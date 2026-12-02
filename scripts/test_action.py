@@ -21,7 +21,8 @@ class ActionTests(unittest.TestCase):
                 "from pathlib import Path\n"
                 "args = sys.argv[1:]\n"
                 "print(json.dumps({'args': args, 'model': os.environ.get('CLAUSURA_MODEL'), "
-                "'vendor': os.environ.get('CLAUSURA_VENDOR')}))\n"
+                "'vendor': os.environ.get('CLAUSURA_VENDOR'), "
+                "'max_iterations': os.environ.get('CLAUSURA_MAX_ITERATIONS')}))\n"
                 "code = int(os.environ['TEST_EXIT'])\n"
                 "if code != 3:\n"
                 "    Path(args[args.index('--output') + 1]).write_text('{}')\n"
@@ -61,9 +62,19 @@ class ActionTests(unittest.TestCase):
                 self.assertEqual(call["args"][-2:], ["--base", "base-ref"])
 
     def test_explicit_override_and_non_pr_run(self):
-        call = self.run_review(0, {"INPUT_MODEL": "override", "INPUT_BASE": ""})
+        call = self.run_review(
+            0,
+            {
+                "INPUT_MODEL": "override",
+                "INPUT_BASE": "",
+                "INPUT_BASELINE": ".clausura-baseline.json",
+                "INPUT_MAX_ITERATIONS": "14",
+            },
+        )
         self.assertEqual(call["model"], "override")
+        self.assertEqual(call["max_iterations"], "14")
         self.assertNotIn("--base", call["args"])
+        self.assertEqual(call["args"][-2:], ["--baseline", ".clausura-baseline.json"])
 
 
 if __name__ == "__main__":

@@ -152,6 +152,8 @@ struct YamlMcpServerConfig {
     url: Option<String>,
     #[serde(default)]
     headers: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    required: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -718,6 +720,7 @@ impl Config {
                         env: s.env,
                         url: s.url,
                         headers: s.headers,
+                        required: s.required,
                     })
                     .collect(),
                 preflight: yaml_task

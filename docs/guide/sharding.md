@@ -40,6 +40,7 @@ the sharded path:
 
 ```yaml
 task:
+  timeout_secs: 1800           # overall wall-clock deadline across all shards
   sharding:
     base: origin/main          # required — enables the sharded path
     paths: ["packages/server/src"]   # optional path filters

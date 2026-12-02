@@ -24,6 +24,18 @@ pub trait Provider: Send + Sync {
         tools: &[ToolDef],
     ) -> Result<ChatResponse, ProviderError>;
 
+    /// Send a chat completion while forbidding tool invocations on this turn
+    /// (used for final-iteration wrap-up and corrective JSON recovery when
+    /// earlier messages already contain tool history).
+    async fn chat_without_tool_calls(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+    ) -> Result<ChatResponse, ProviderError> {
+        let _ = tools;
+        self.chat_with_tools(messages, &[]).await
+    }
+
     /// Count tokens in text using the provider-specific tokenizer.
     fn count_tokens(&self, text: &str) -> u64;
 
@@ -313,10 +325,20 @@ impl OpenAICompatibleProvider {
             .map_err(ProviderError::NetworkError)?;
         Ok(Self { config, client })
     }
+    #[cfg(test)]
     fn build_request_body(
         &self,
         messages: &[Message],
         tools: Option<&[ToolDef]>,
+    ) -> serde_json::Value {
+        self.build_request_body_with_choice(messages, tools, false)
+    }
+
+    fn build_request_body_with_choice(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDef]>,
+        disable_tool_calls: bool,
     ) -> serde_json::Value {
         let mut body = serde_json::json!({
             "model": self.config.model,
@@ -332,6 +354,9 @@ impl OpenAICompatibleProvider {
         if let Some(tools) = tools {
             if !tools.is_empty() {
                 body["tools"] = serialize_tool_defs(tools);
+                if disable_tool_calls {
+                    body["tool_choice"] = serde_json::json!("none");
+                }
             }
         }
 
@@ -344,8 +369,18 @@ impl OpenAICompatibleProvider {
         messages: &[Message],
         tools: Option<&[ToolDef]>,
     ) -> Result<ChatResponse, ProviderError> {
+        self.send_chat_request_with_choice(messages, tools, false)
+            .await
+    }
+
+    async fn send_chat_request_with_choice(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDef]>,
+        disable_tool_calls: bool,
+    ) -> Result<ChatResponse, ProviderError> {
         let url = format!("{}/chat/completions", self.config.base_url);
-        let body = self.build_request_body(messages, tools);
+        let body = self.build_request_body_with_choice(messages, tools, disable_tool_calls);
         let auth = format!("Bearer {}", self.config.api_key);
         let data = send_json_with_retry(
             &self.client,
@@ -440,6 +475,15 @@ impl Provider for OpenAICompatibleProvider {
         tools: &[ToolDef],
     ) -> Result<ChatResponse, ProviderError> {
         self.send_chat_request(messages, Some(tools)).await
+    }
+
+    async fn chat_without_tool_calls(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+    ) -> Result<ChatResponse, ProviderError> {
+        self.send_chat_request_with_choice(messages, Some(tools), true)
+            .await
     }
 
     fn count_tokens(&self, text: &str) -> u64 {
@@ -821,21 +865,12 @@ impl CustomProvider {
             .map_err(ProviderError::NetworkError)?;
         Ok(Self { config, client })
     }
-}
 
-// Re-use the OpenAI-compatible request/response logic
-// The CustomProvider delegates to the same OpenAI API format
-
-#[async_trait]
-impl Provider for CustomProvider {
-    async fn chat(&self, messages: &[Message]) -> Result<ChatResponse, ProviderError> {
-        self.chat_with_tools(messages, &[]).await
-    }
-
-    async fn chat_with_tools(
+    async fn send_chat_with_choice(
         &self,
         messages: &[Message],
         tools: &[ToolDef],
+        disable_tool_calls: bool,
     ) -> Result<ChatResponse, ProviderError> {
         let url = format!("{}/chat/completions", self.config.base_url);
 
@@ -852,6 +887,9 @@ impl Provider for CustomProvider {
         }
         if !tools.is_empty() {
             body["tools"] = serialize_tool_defs(tools);
+            if disable_tool_calls {
+                body["tool_choice"] = serde_json::json!("none");
+            }
         }
 
         let auth_val = if self.config.auth_header.to_lowercase() == "authorization" {
@@ -869,6 +907,32 @@ impl Provider for CustomProvider {
         )
         .await?;
         OpenAICompatibleProvider::parse_response(data)
+    }
+}
+
+// Re-use the OpenAI-compatible request/response logic
+// The CustomProvider delegates to the same OpenAI API format
+
+#[async_trait]
+impl Provider for CustomProvider {
+    async fn chat(&self, messages: &[Message]) -> Result<ChatResponse, ProviderError> {
+        self.send_chat_with_choice(messages, &[], false).await
+    }
+
+    async fn chat_with_tools(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+    ) -> Result<ChatResponse, ProviderError> {
+        self.send_chat_with_choice(messages, tools, false).await
+    }
+
+    async fn chat_without_tool_calls(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+    ) -> Result<ChatResponse, ProviderError> {
+        self.send_chat_with_choice(messages, tools, true).await
     }
 
     fn count_tokens(&self, text: &str) -> u64 {
@@ -1827,5 +1891,32 @@ pub mod tests {
         assert_eq!(tool_defs.len(), 2);
         assert!(tool_defs[0].get("cache_control").is_none());
         assert_eq!(tool_defs[1]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn test_openai_build_body_with_choice_disables_tool_calls_safely() {
+        let provider = make_provider();
+        let tools = vec![ToolDef {
+            name: "read_file".into(),
+            description: "Read file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let with_tools = provider.build_request_body_with_choice(
+            &[Message::new(Role::User, "wrap up")],
+            Some(&tools),
+            true,
+        );
+        assert_eq!(with_tools["tool_choice"], "none");
+        assert_eq!(with_tools["tools"].as_array().unwrap().len(), 1);
+
+        // When no tools exist, neither `tools` nor `tool_choice` is emitted
+        // (OpenAI rejects `tool_choice` when `tools` is absent).
+        let without_tools = provider.build_request_body_with_choice(
+            &[Message::new(Role::User, "wrap up")],
+            Some(&[]),
+            true,
+        );
+        assert!(without_tools.get("tools").is_none());
+        assert!(without_tools.get("tool_choice").is_none());
     }
 }

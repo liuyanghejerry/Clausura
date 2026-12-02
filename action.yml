@@ -38,6 +38,12 @@ inputs:
   timeout:
     description: 'Override timeout in seconds'
     required: false
+  max_iterations:
+    description: 'Override max agent loop iterations'
+    required: false
+  baseline:
+    description: 'Optional baseline JSON file to filter accepted legacy findings'
+    required: false
   post_pr_comment:
     description: 'Post or update a Markdown review summary comment on the pull request'
     required: false
@@ -60,6 +66,9 @@ outputs:
   summary:
     description: 'Run summary JSON path (file may be absent on setup/config errors)'
     value: ${{ steps.review.outputs.report-dir }}/summary.json
+  markdown:
+    description: 'Markdown review report path (file may be absent on setup/config errors)'
+    value: ${{ steps.review.outputs.report-dir }}/summary.md
 
 runs:
   using: 'composite'
@@ -72,30 +81,40 @@ runs:
         set -euo pipefail
 
         # Map runner OS/arch to release target triple
-        case "${{ runner.os }}" in
-          Linux) os_part="unknown-linux-gnu" ;;
-          macOS) os_part="apple-darwin" ;;
-          *)     echo "::error::Unsupported runner OS: ${{ runner.os }}"; exit 1 ;;
-        esac
-
         case "${{ runner.arch }}" in
           X64)   arch_part="x86_64" ;;
           ARM64) arch_part="aarch64" ;;
           *)     echo "::error::Unsupported runner arch: ${{ runner.arch }}"; exit 1 ;;
         esac
 
-        TARGET="${arch_part}-${os_part}"
-        TARBALL="clausura-${TARGET}.tar.gz"
+        case "${{ runner.os }}" in
+          Linux) CANDIDATES=("${arch_part}-unknown-linux-musl" "${arch_part}-unknown-linux-gnu") ;;
+          macOS) CANDIDATES=("${arch_part}-apple-darwin") ;;
+          *)     echo "::error::Unsupported runner OS: ${{ runner.os }}"; exit 1 ;;
+        esac
 
         if [ "$CLAUSURA_VERSION" = "latest" ]; then
           BASE_URL="https://github.com/liuyanghejerry/Clausura/releases/latest/download"
         else
-          BASE_URL="https://github.com/liuyanghejerry/Clausura/releases/download/v${CLAUSURA_VERSION}"
+          NORM_VERSION="${CLAUSURA_VERSION#v}"
+          BASE_URL="https://github.com/liuyanghejerry/Clausura/releases/download/v${NORM_VERSION}"
         fi
 
         TMP_DIR="$(mktemp -d)"
-        echo "Downloading ${TARBALL} from ${BASE_URL}..."
-        curl -fsSL -o "$TMP_DIR/$TARBALL" "$BASE_URL/$TARBALL"
+        TARBALL=""
+        for target in "${CANDIDATES[@]}"; do
+          cand="clausura-${target}.tar.gz"
+          echo "Downloading ${cand} from ${BASE_URL}..."
+          if curl -fsSL -o "$TMP_DIR/$cand" "$BASE_URL/$cand"; then
+            TARBALL="$cand"
+            TARGET="$target"
+            break
+          fi
+        done
+        if [ -z "$TARBALL" ]; then
+          echo "::error::Failed to download clausura release archive from ${BASE_URL}"
+          exit 1
+        fi
         curl -fsSL -o "$TMP_DIR/checksums.txt" "$BASE_URL/checksums.txt"
 
         # Verify SHA256 checksum (Linux has sha256sum, macOS has shasum)
@@ -125,11 +144,13 @@ runs:
       env:
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_BASE: ${{ inputs.base }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_API_KEY: ${{ inputs.api_key }}
         INPUT_MODEL: ${{ inputs.model }}
         INPUT_VENDOR: ${{ inputs.vendor }}
         INPUT_TOKEN_BUDGET: ${{ inputs.token_budget }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_MAX_ITERATIONS: ${{ inputs.max_iterations }}
         INPUT_POST_PR_COMMENT: ${{ inputs.post_pr_comment }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
       run: bash "$GITHUB_ACTION_PATH/scripts/run-action.sh"

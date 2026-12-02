@@ -20,9 +20,9 @@ OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 
 case "$OS" in
-    linux)   TARGET="unknown-linux-gnu" ;;
-    darwin)  TARGET="apple-darwin" ;;
-    mingw*|msys*|cygwin*) OS="windows"; TARGET="pc-windows-msvc" ;;
+    linux)   TARGETS=("unknown-linux-musl" "unknown-linux-gnu") ;;
+    darwin)  TARGETS=("apple-darwin") ;;
+    mingw*|msys*|cygwin*) error "Native Windows is not supported. Run under WSL2 or use Docker (ghcr.io/liuyanghejerry/clausura)."; exit 1 ;;
     *)       error "Unsupported OS: $OS"; exit 1 ;;
 esac
 
@@ -48,34 +48,42 @@ mkdir -p "$INSTALL_DIR"
 if [ "$APP_VERSION" = "latest" ]; then
     BASE_URL="https://github.com/$GITHUB_REPO/releases/latest/download"
 else
+    APP_VERSION="${APP_VERSION#v}"
     BASE_URL="https://github.com/$GITHUB_REPO/releases/download/v${APP_VERSION}"
 fi
-DOWNLOAD_URL="$BASE_URL/${APP_NAME}-${ARCH}-${TARGET}.tar.gz"
 CHECKSUMS_URL="$BASE_URL/checksums.txt"
 
 # --- Try prebuilt binary first ---
 download_binary() {
-    info "Downloading $APP_NAME $APP_VERSION for ${ARCH}-${TARGET}..."
     local tmp_dir
     tmp_dir=$(mktemp -d)
     trap "rm -rf '$tmp_dir'" EXIT
 
-    local http_code
-    if command -v curl &>/dev/null; then
-        http_code=$(curl -fsSL -w "%{http_code}" -o "$tmp_dir/${APP_NAME}.tar.gz" "$DOWNLOAD_URL")
-    elif command -v wget &>/dev/null; then
-        # wget: capture HTTP status from server response headers
-        http_code=$(wget -q --server-response "$DOWNLOAD_URL" -O "$tmp_dir/${APP_NAME}.tar.gz" 2>&1 | \
-            awk '/HTTP\// {print $2}' | tail -1)
-        if [ -z "$http_code" ]; then
-            http_code="000"
+    local http_code="000"
+    local tarball_name=""
+    for target in "${TARGETS[@]}"; do
+        local cand="${APP_NAME}-${ARCH}-${target}.tar.gz"
+        local url="$BASE_URL/$cand"
+        info "Downloading $APP_NAME $APP_VERSION for ${ARCH}-${target}..."
+        if command -v curl &>/dev/null; then
+            http_code=$(curl -sSL -w "%{http_code}" -o "$tmp_dir/${APP_NAME}.tar.gz" "$url" || echo "000")
+        elif command -v wget &>/dev/null; then
+            http_code=$(wget -q --server-response "$url" -O "$tmp_dir/${APP_NAME}.tar.gz" 2>&1 | \
+                awk '/HTTP\// {print $2}' | tail -1)
+            if [ -z "$http_code" ]; then
+                http_code="000"
+            fi
+        else
+            error "curl or wget is required for download"
+            return 1
         fi
-    else
-        error "curl or wget is required for download"
-        return 1
-    fi
+        if [ "$http_code" = "200" ]; then
+            tarball_name="$cand"
+            break
+        fi
+    done
 
-    if [ "$http_code" != "200" ]; then
+    if [ -z "$tarball_name" ]; then
         warn "Prebuilt binary not available (HTTP $http_code)"
         return 1
     fi
@@ -92,7 +100,6 @@ download_binary() {
         return 1
     fi
 
-    local tarball_name="${APP_NAME}-${ARCH}-${TARGET}.tar.gz"
     local verify_ok=1
     if [ "$OS" = "darwin" ]; then
         (cd "$tmp_dir" && grep " ${tarball_name}\$" checksums.txt | shasum -a 256 -c) && verify_ok=0

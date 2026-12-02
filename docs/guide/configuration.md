@@ -88,11 +88,13 @@ task:
 
   # ── Gating Rules ──────────────────────────────────
   gating:                            # Optional. Evaluated in declaration order.
-    - rule: sql-injection            # Rule ID. Matches findings by rule_id field.
+    - rule: sql-injection            # Exact rule ID or `*` wildcard (e.g. `lsp-*`, `*`).
       description: "No SQL injection"
       min_severity: error            # hint | info | warning | error
       max_findings: 0                # Maximum allowed findings at this severity or above.
       action: fail                   # fail | warn | ignore
+      paths: []                      # Optional include globs (e.g. ["src/**"]).
+      exclude_paths: []              # Optional exclude globs (e.g. ["tests/**"]).
     - rule: hardcoded-secret
       description: "No hardcoded credentials"
       min_severity: error
@@ -105,14 +107,16 @@ task:
       action: warn
 
   # ── Findings Verification (optional) ──────────────
-  # Fail-open pre-gating filter: a System One decision model (TypeSafe Jev)
-  # scores each finding and drops the ones below `threshold` from gating.
+  # Fail-open pre-gating filter: TypeSafe Jev (`provider: jev`) or LLM-as-a-Judge
+  # (`provider: llm`) scores each finding and drops those below `threshold`.
   # See docs/guide/findings-verification.md.
   verify:
     enabled: false                   # Master switch (or CLAUSURA_VERIFY=1).
+    provider: jev                    # `jev` or `llm`.
     threshold: 0.5                   # Keep-threshold on P(finding is genuine).
-    model: jev-latest                # Decision model id.
-    base_url: "https://api.typesafe.ai"  # `/v1/systemone` is appended.
+    model: jev-latest                # Decision/judge model id.
+    context_lines: 15                # Surrounding source lines sent to `provider: llm`.
+    base_url: "https://api.typesafe.ai"  # `/v1/systemone` is appended for `jev`.
     api_key_env: TYPESAFE_API_KEY    # Env var holding the decision API key.
     timeout_secs: 30                 # Per-request timeout.
     max_findings: 100                # Cost guard; excess findings pass unverified.
@@ -442,6 +446,8 @@ verification with a warning.
 ## CLI Flags
 
 ```
+clausura init [--workspace <PATH>] [--with-workflow] [--force]
+
 clausura run [OPTIONS]
 
   -c, --config <PATH>       Config file path              [default: .clausura.yaml]
@@ -450,12 +456,15 @@ clausura run [OPTIONS]
       --api-key <KEY>       API key
       --token-budget <N>    Token budget override
       --timeout <SECS>      Timeout override
-      --summary <PATH>      Write a machine-readable run summary JSON
-                            (status, incomplete reason, findings count, usage)
       --max-iterations <N>  Max agent loop iterations      [default: 10]
       --shell-timeout <SECS> Per-command shell_exec timeout [default: 120]
+      --base <REF>          Review merge-base(REF, HEAD)..HEAD (also overrides sharding.base)
       --workspace <PATH>    Workspace root                 [default: cwd]
       --output <PATH>       SARIF output path              [default: clausura-output.sarif]
+      --summary <PATH>      Write a machine-readable run summary JSON
+      --markdown <PATH>     Write a developer-friendly Markdown review report
+      --baseline <PATH>     Filter out legacy findings matching a saved baseline JSON
+      --write-baseline <P>  Write current findings as a baseline JSON file
       --resume              Resume from last checkpoint
       --log-format <FMT>    Log format (json|pretty)        [default: json]
       --dry-run             Validate config and print execution plan

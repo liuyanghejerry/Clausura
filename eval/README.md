@@ -110,10 +110,10 @@ Outputs under `eval-results/matrix/`:
   as a `--baseline` for later diffs.
 - `<model-slug>/<scenario>/<variant>/run-*/` — SARIF + event logs (audit).
 
-`--variant default` compares the baseline variant of each scenario;
-scenarios without that variant (e.g. `sharded-security-audit`, whose
-variants are `sharded`/`monolithic`) are skipped with a note. Run those
-separately with `--scenario <name> --variant <name>`.
+`--variant default` compares the baseline variant of each scenario across
+every model in `eval/models.yaml`; any scenario that omits a `default`
+variant is skipped with a note and can be run separately with
+`--scenario <name> --variant <name>`.
 
 A model whose runs bill zero tokens is rendered as a provider/auth failure
 in the matrix, not as 0% recall — do not publish such a report as a model

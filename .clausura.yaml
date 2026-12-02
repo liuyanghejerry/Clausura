@@ -1,0 +1,40 @@
+version: "1"
+task:
+  name: clausura-self-review
+  model: gpt-5.4-mini
+  vendor: openai
+  skill_prompts:
+    - clausura-rust-review
+  token_budget: 48000
+  max_total_tokens: 250000
+  timeout_secs: 300
+  max_iterations: 10
+  temperature: 0.0
+  ambiguity_policy: fail_closed
+  on_incomplete: fail
+  gating:
+    - rule: sandbox-escape
+      description: Block workspace path traversal, symlink escapes, allowlist bypasses, or ambient secret leaks
+      min_severity: error
+      max_findings: 0
+      action: fail
+    - rule: fail-open-regression
+      description: Block changes that let incomplete or errored agent runs silently exit 0 under fail-closed policy
+      min_severity: error
+      max_findings: 0
+      action: fail
+    - rule: hardcoded-secret
+      description: Block live API keys, tokens, or credentials outside test/eval fixtures
+      min_severity: error
+      max_findings: 0
+      action: fail
+      exclude_paths:
+        - "eval/**"
+        - "crates/*/tests/**"
+    - rule: panic-unwrap
+      description: Warn on panicking unwrap/expect on untrusted I/O or network payloads in production code
+      min_severity: warning
+      max_findings: 3
+      action: warn
+      paths:
+        - "crates/*/src/**"

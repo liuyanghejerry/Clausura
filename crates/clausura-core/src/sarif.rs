@@ -41,6 +41,11 @@ impl SarifFormatter {
         incomplete: bool,
         reason: Option<&str>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         let content = Self::to_string_with_status(findings, incomplete, reason)?;
         fs::write(path, content)?;
         Ok(())
@@ -54,11 +59,20 @@ impl SarifFormatter {
         let results: Vec<serde_json::Value> =
             findings.iter().map(Self::finding_to_result).collect();
 
+        let mut seen_rules = std::collections::HashSet::new();
+        let rules: Vec<serde_json::Value> = findings
+            .iter()
+            .filter(|f| seen_rules.insert(f.rule_id.as_str()))
+            .map(|f| serde_json::json!({ "id": f.rule_id }))
+            .collect();
+
         let mut run = serde_json::json!({
             "tool": {
                 "driver": {
                     "name": "Clausura",
-                    "informationUri": "https://github.com/liuyanghejerry/Clausura"
+                    "version": crate::build_info::VERSION,
+                    "informationUri": "https://github.com/liuyanghejerry/Clausura",
+                    "rules": rules
                 }
             },
             "results": results
@@ -108,20 +122,28 @@ impl SarifFormatter {
             "level": Self::severity_to_level(&finding.severity),
             "message": {
                 "text": finding.message
+            },
+            "partialFingerprints": {
+                "primaryLocationLineHash": crate::suppression::finding_fingerprint(finding)
             }
         });
 
         if let Some(loc) = &finding.location {
-            result["locations"] = serde_json::json!([{
-                "physicalLocation": {
-                    "artifactLocation": {
-                        "uri": loc.file
-                    },
-                    "region": {
-                        "startLine": loc.line_start,
-                        "endLine": loc.line_end
-                    }
+            let mut physical = serde_json::json!({
+                "artifactLocation": {
+                    "uri": loc.file
                 }
+            });
+            // SARIF v2.1.0 requires `startLine >= 1` and `endLine >= startLine`.
+            // File-level findings (`line_start == 0`) omit `region` cleanly.
+            if loc.line_start >= 1 {
+                physical["region"] = serde_json::json!({
+                    "startLine": loc.line_start,
+                    "endLine": loc.line_end.max(loc.line_start)
+                });
+            }
+            result["locations"] = serde_json::json!([{
+                "physicalLocation": physical
             }]);
         }
 
@@ -274,5 +296,67 @@ mod tests {
             assert!(parsed["runs"][0]["properties"]["status"].is_null());
             assert!(parsed["runs"][0].get("invocations").is_none());
         }
+    }
+
+    #[test]
+    fn test_file_level_finding_omits_zero_line_region_and_adds_metadata() {
+        let file_level = Finding {
+            id: Uuid::new_v4(),
+            rule_id: "sql-injection".into(),
+            severity: Severity::Error,
+            message: "File-level issue".into(),
+            location: Some(Location {
+                file: "src/db.rs".into(),
+                line_start: 0,
+                line_end: 0,
+                column_start: 0,
+                column_end: 0,
+            }),
+            evidence: "SELECT *".into(),
+        };
+        let inverted = Finding {
+            id: Uuid::new_v4(),
+            rule_id: "sql-injection".into(),
+            severity: Severity::Warning,
+            message: "Inverted lines".into(),
+            location: Some(Location {
+                file: "src/db.rs".into(),
+                line_start: 20,
+                line_end: 10,
+                column_start: 1,
+                column_end: 1,
+            }),
+            evidence: "SELECT 1".into(),
+        };
+
+        let sarif = SarifFormatter::to_string(&[file_level, inverted]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&sarif).unwrap();
+
+        let rules = parsed["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["id"], "sql-injection");
+
+        let r0 = &parsed["runs"][0]["results"][0];
+        assert!(
+            r0["locations"][0]["physicalLocation"]
+                .get("region")
+                .is_none(),
+            "startLine=0 must be omitted to satisfy SARIF v2.1.0 schema"
+        );
+        assert!(r0["partialFingerprints"]["primaryLocationLineHash"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+
+        let r1 = &parsed["runs"][0]["results"][1];
+        assert_eq!(
+            r1["locations"][0]["physicalLocation"]["region"]["startLine"],
+            20
+        );
+        assert_eq!(
+            r1["locations"][0]["physicalLocation"]["region"]["endLine"],
+            20
+        );
     }
 }

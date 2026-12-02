@@ -456,14 +456,16 @@ async fn execute_sharded_task(
         },
     );
 
-    let mcp_manager = Arc::new(
-        crate::mcp::McpClientManager::start_in_workspace(
-            &config.task.mcp_servers,
-            config.task.shell_timeout_secs,
-            Some(&workspace),
-        )
-        .await,
-    );
+    let mcp_manager = match crate::mcp::McpClientManager::start_checked(
+        &config.task.mcp_servers,
+        config.task.shell_timeout_secs,
+        Some(&workspace),
+    )
+    .await
+    {
+        Ok(mgr) => Arc::new(mgr),
+        Err(e) => return execution_error(config, start, e, None),
+    };
 
     let all_pr_files: Arc<Vec<String>> =
         Arc::new(file_diffs.iter().map(|fd| fd.path.clone()).collect());
@@ -1062,12 +1064,16 @@ async fn execute_single_task(config: &Config, options: ExecutionOptions) -> Exec
     // Start MCP servers and register their tools.
     // Kept alive in `_mcp_manager` for the duration of this task;
     // dropped processes are killed via kill_on_drop(true).
-    let _mcp_manager = crate::mcp::McpClientManager::start_in_workspace(
+    let _mcp_manager = match crate::mcp::McpClientManager::start_checked(
         &config.task.mcp_servers,
         config.task.shell_timeout_secs,
         Some(&config.workspace),
     )
-    .await;
+    .await
+    {
+        Ok(mgr) => mgr,
+        Err(e) => return execution_error(config, start, e, None),
+    };
     if let Some(ref mgr) = _mcp_manager {
         mgr.register_all_with_spill(&mut tools, Some(spill_store));
     }

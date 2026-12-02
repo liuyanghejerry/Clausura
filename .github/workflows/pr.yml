@@ -10,7 +10,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -46,6 +46,73 @@ jobs:
         run: |
           python3 scripts/test_ci_review.py
           python3 scripts/test_gating.py
+
+      - name: Validate repository .clausura.yaml
+        if: runner.os == 'Linux'
+        run: cargo run --quiet -p clausura-cli -- run --config .clausura.yaml --validate-config
+
+  self-review:
+    name: Dogfood Clausura Review
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-build-
+
+      - name: Build clausura-cli
+        run: |
+          cargo build --release -p clausura-cli
+          echo "$PWD/target/release" >> "$GITHUB_PATH"
+
+      - name: Run self-review (when CLAUSURA_API_KEY secret is configured)
+        id: review
+        env:
+          CLAUSURA_API_KEY: ${{ secrets.CLAUSURA_API_KEY }}
+          CLAUSURA_VENDOR: ${{ vars.CLAUSURA_VENDOR }}
+          CLAUSURA_MODEL: ${{ vars.CLAUSURA_MODEL }}
+          INPUT_CONFIG: .clausura.yaml
+          INPUT_BASE: ${{ github.event.pull_request.base.sha }}
+          INPUT_POST_PR_COMMENT: 'true'
+          INPUT_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "${CLAUSURA_API_KEY:-}" ]; then
+            echo "::notice::CLAUSURA_API_KEY secret is not configured; validated .clausura.yaml only."
+            clausura run --config .clausura.yaml --validate-config
+            exit 0
+          fi
+          bash scripts/run-action.sh
+
+      - name: Upload self-review report
+        if: ${{ always() && steps.review.outputs.report-dir != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: clausura-self-review-${{ github.run_attempt }}
+          path: ${{ steps.review.outputs.report-dir }}
+          if-no-files-found: warn
+
+      - name: Apply self-review verdict
+        if: ${{ always() && steps.review.outputs.exit-code != '' }}
+        run: exit "${{ steps.review.outputs.exit-code }}"
 
   audit:
     name: Security Audit

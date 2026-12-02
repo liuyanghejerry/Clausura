@@ -56,8 +56,21 @@ impl McpClientManager {
         tool_timeout_secs: u64,
         workspace: Option<&Path>,
     ) -> Option<Self> {
+        Self::start_checked(servers, tool_timeout_secs, workspace)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Start all configured MCP servers, returning `Err` immediately when any
+    /// server marked `required: true` fails to connect or discover tools.
+    pub async fn start_checked(
+        servers: &[McpServerConfig],
+        tool_timeout_secs: u64,
+        workspace: Option<&Path>,
+    ) -> Result<Option<Self>, String> {
         if servers.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let workspace_buf = workspace.map(Path::to_path_buf);
@@ -74,6 +87,12 @@ impl McpClientManager {
                     clients.push(client);
                 }
                 Err(e) => {
+                    if cfg.required {
+                        return Err(format!(
+                            "Required MCP server '{}' failed to connect: {e}",
+                            cfg.name
+                        ));
+                    }
                     tracing::warn!(
                         server = %cfg.name,
                         error = %e,
@@ -84,10 +103,10 @@ impl McpClientManager {
         }
 
         if clients.is_empty() {
-            return None;
+            return Ok(None);
         }
 
-        Some(Self { clients })
+        Ok(Some(Self { clients }))
     }
 
     /// Register all discovered MCP tools into the given `ToolRegistry`.
@@ -765,6 +784,33 @@ impl McpChild {
                 continue;
             }
 
+            // Reply cleanly to server-initiated JSON-RPC requests (both "method"
+            // and "id" present, e.g. `ping` or `roots/list`) instead of treating
+            // their request id as a mismatched response id.
+            if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
+                let reply = if method == "ping" {
+                    serde_json::json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": msg["id"],
+                        "result": {}
+                    })
+                } else if method == "roots/list" {
+                    serde_json::json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": msg["id"],
+                        "result": { "roots": [] }
+                    })
+                } else {
+                    serde_json::json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": msg["id"],
+                        "error": { "code": -32601, "message": "Method not supported by client" }
+                    })
+                };
+                let _ = self.send(&reply).await;
+                continue;
+            }
+
             let msg_id = msg["id"].as_u64().ok_or_else(|| {
                 McpError::Protocol("JSON-RPC response missing numeric 'id'".into())
             })?;
@@ -808,17 +854,39 @@ fn spawn_server(
     cmd.stderr(std::process::Stdio::inherit());
     cmd.kill_on_drop(true);
 
-    // Build a minimal environment similar to shell_exec's approach.
+    // Scrub ambient secrets (`CLAUSURA_API_KEY`, CI tokens, etc.) with
+    // `env_clear()`, while preserving the host `PATH` and standard toolchain
+    // directories so user-configured MCP servers (`npx`, `pyright`, `agent-lsp`,
+    // Homebrew `/opt/homebrew/bin`, GitHub Actions `/opt/hostedtoolcache`,
+    // `~/.local/bin`, `~/.cargo/bin`) resolve reliably across CI and macOS.
     cmd.env_clear();
-    let mut path = "/usr/local/bin:/usr/bin:/bin".to_string();
+    let mut path = std::env::var("PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
     if let Some(home) = std::env::var_os("HOME") {
-        let cargo_bin = std::path::Path::new(&home).join(".cargo/bin");
-        if cargo_bin.is_dir() {
-            path = format!("{path}:{}", cargo_bin.display());
+        for sub in [".local/bin", ".cargo/bin"] {
+            let candidate = std::path::Path::new(&home).join(sub);
+            let cand_str = candidate.to_string_lossy();
+            if candidate.is_dir() && !path.split(':').any(|seg| seg == cand_str) {
+                path = format!("{path}:{cand_str}");
+            }
         }
     }
     cmd.env("PATH", &path);
-    for name in ["HOME", "TERM", "LANG", "TMPDIR"] {
+    for name in [
+        "HOME",
+        "TERM",
+        "LANG",
+        "TMPDIR",
+        "USER",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "NVM_DIR",
+        "GOPATH",
+    ] {
         if let Ok(val) = std::env::var(name) {
             cmd.env(name, val);
         }
@@ -1058,6 +1126,7 @@ while True:
             env: std::collections::HashMap::new(),
             url: None,
             headers: std::collections::HashMap::new(),
+            required: false,
         }
     }
 
@@ -1150,6 +1219,7 @@ while True:
             env,
             url: None,
             headers: std::collections::HashMap::new(),
+            required: false,
         };
 
         let manager = McpClientManager::start(&[cfg], 30)
@@ -1198,6 +1268,7 @@ while True:
             env: std::collections::HashMap::new(),
             url: None,
             headers: std::collections::HashMap::new(),
+            required: false,
         };
 
         let manager = McpClientManager::start(&[cfg], 30).await;
@@ -1456,6 +1527,7 @@ while True:
             env: std::collections::HashMap::new(),
             url: Some(format!("{}/mcp", server.uri())),
             headers,
+            required: false,
         };
 
         let manager = McpClientManager::start(&[cfg], 10)
@@ -1469,5 +1541,23 @@ while True:
             .expect("remote tool registered");
         let out = tool.execute(json!({"path": "src"})).await.unwrap();
         assert_eq!(out, "remote-ok");
+    }
+
+    #[tokio::test]
+    async fn test_mcp_required_server_fails_closed_when_unavailable() {
+        let cfg = McpServerConfig {
+            name: "mandatory-lsp".into(),
+            command: "nonexistent-command-xyz-99999".into(),
+            args: vec![],
+            env: std::collections::HashMap::new(),
+            url: None,
+            headers: std::collections::HashMap::new(),
+            required: true,
+        };
+        let err = McpClientManager::start_checked(&[cfg], 10, None)
+            .await
+            .err()
+            .expect("required MCP server failure must return Err");
+        assert!(err.contains("mandatory-lsp"));
     }
 }

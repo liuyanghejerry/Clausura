@@ -74,7 +74,7 @@ cargo build --release --package clausura-cli
 
 ```bash
 clausura --version
-# clausura 1.0.0 (commit: abc1234, built: 2026-05-23)
+# clausura 1.12.0 (commit: 62521dd, built: 2026-12-02)
 ```
 
 ## Supported LLM Providers
@@ -319,21 +319,24 @@ task:
 
   # Gating rules
   gating:                            # Optional. Evaluated in order.
-    - rule: no-critical
+    - rule: no-critical              # Exact rule_id or `*` wildcard (e.g. `lsp-*`, `*`)
       description: "No critical errors"
       min_severity: error
       max_findings: 0
       action: fail
+      paths: []                      # Optional include globs (e.g. ["src/**"])
+      exclude_paths: []              # Optional exclude globs (e.g. ["tests/**"])
 
-  # Findings verification (optional, System One decision model)
+  # Findings verification (optional: TypeSafe Jev decision model or LLM-as-a-Judge)
   verify:
-    enabled: false                   # Default. Score every finding with a yes/no
-                                     # decision-model call before gating.
+    enabled: false                   # Default. Score every finding before gating.
+    provider: jev                    # `jev` (TypeSafe System One) or `llm` (LLM-as-a-Judge with source context).
     threshold: 0.5                   # Default. Findings with P(genuine) below this are
                                      # excluded from gating. Fail-open on API errors.
-    model: jev-latest                # Default. Decision model id.
-    base_url: "https://api.typesafe.ai"  # Default. `/v1/systemone` is appended.
-    api_key_env: TYPESAFE_API_KEY    # Default. Env var holding the decision API key.
+    model: jev-latest                # Default (or reuses task model when `provider: llm`).
+    context_lines: 15                # Default. Surrounding source lines sent to `provider: llm`.
+    base_url: "https://api.typesafe.ai"  # Default for `jev`; `/v1/systemone` is appended.
+    api_key_env: TYPESAFE_API_KEY    # Default for `jev`.
     timeout_secs: 30                 # Default. Per-request timeout.
     max_findings: 100                # Default. Cost guard; excess findings pass unverified.
 ```
@@ -342,29 +345,33 @@ task:
 
 | Field         | Type   | Description                                      |
 |---------------|--------|--------------------------------------------------|
-| `rule`        | string | Rule ID. Findings with matching `rule_id` count. |
+| `rule`        | string | Exact rule ID or `*` wildcard pattern (e.g. `sql-injection`, `lsp-*`, `*`). |
 | `description` | string | Human-readable description.                      |
 | `min_severity`| string | Minimum severity: `hint`, `info`, `warning`, `error`. |
 | `max_findings`| number | Maximum allowed findings at or above this severity. |
 | `action`      | string | `fail` (exit 1), `warn` (log only), `ignore` (skip). |
+| `paths`       | string[] | Optional include path globs (e.g. `["src/**"]`). |
+| `exclude_paths`| string[] | Optional exclude path globs (e.g. `["tests/**", "**/*_test.rs"]`). |
 
-### Findings verification (System One decision model)
+Inline suppression (`// clausura-ignore: <rule_id|*> -- <reason>`) and legacy baselines (`--write-baseline` / `--baseline`) are also supported for incremental rollout.
+
+### Findings verification (System One decision model or LLM-as-a-Judge)
 
 When `task.verify.enabled` is true (or `CLAUSURA_VERIFY=1`), every finding is
-scored before gating by a System One decision model (e.g. TypeSafe Jev — a
-non-generative model that returns calibrated probabilities, not text). The
-decision model answers one yes/no question per finding: *"is this finding
-genuine and supported by its own evidence?"* Findings whose probability falls
+scored before gating by either:
+- **`provider: jev` (default)** — a System One decision model (e.g. TypeSafe Jev) that returns calibrated probabilities without generating prose; or
+- **`provider: llm`** — an LLM-as-a-Judge verifier that inspects both the finding and surrounding source code lines (`verify.context_lines`, default 15; reuses `task.vendor`/`task.model` or an optional dedicated `verify.vendor`).
+
+Findings whose probability falls
 below `verify.threshold` are excluded from gating, SARIF, and the report's
 finding list; they are recorded under `verification.filtered_findings` in the
 run summary and report JSON for audit.
 
 Verification is fail-open: request errors, timeouts, and unparseable
 responses keep the finding (counted as `verification.failed`), and a missing
-`$TYPESAFE_API_KEY` skips verification entirely with a warning — a
-decision-API outage can never block CI. The review LLM still does all
-open-ended analysis; verification only audits its output. Set the key via
-`TYPESAFE_API_KEY` (get one at console.typesafe.ai).
+API key skips verification entirely with a warning — a
+verifier outage can never block CI. The review LLM still does all
+open-ended analysis; verification only audits its output.
 
 → Full guide: [`docs/guide/findings-verification.md`](docs/guide/findings-verification.md)
 
@@ -460,7 +467,6 @@ Use a full PR workflow, including checkout of the PR head and history:
 
 ```yaml
 # Copy to .github/workflows/clausura.yml in the repository to review.
-# Use an Action ref and binary release containing --base (after v1.7.0).
 name: Clausura Review
 on: [pull_request]
 permissions:
@@ -487,10 +493,6 @@ jobs:
           api_key: ${{ secrets.LLM_API_KEY }}
           base: ${{ github.event.pull_request.base.sha }}
 ```
-
-The updated Action / `--base` behavior requires a release after v1.7.0 containing
-these changes. Until then, build this branch; see the
-[CI guide](docs/guide/ci-integration.md) for the direct-binary path.
 
 The Action reviews `merge-base(base, HEAD)..HEAD`, uploads SARIF, summary JSON
 (when available), the execution log and exit code, then preserves the review's
@@ -548,7 +550,7 @@ task:
         Authorization: "Bearer ${SCANNER_TOKEN}"
 ```
 
-Clausura spawns each server once at task start inside the workspace directory, performs the MCP initialize handshake, discovers available tools via `tools/list`, registers them as `mcp__<server>__<tool>` in the agent's tool list, and keeps the server process alive across tool calls (with automatic reconnect on pipe errors and spill-backed truncation on oversized outputs). Configured MCP tools are also shared across sharded audit runs; only `preflight` checks require a separate non-sharded task.
+Clausura spawns each server once at task start inside the workspace directory (inheriting the host `PATH` while scrubbing ambient API keys/secrets), performs the MCP initialize handshake, discovers available tools via `tools/list`, registers them as `mcp__<server>__<tool>` in the agent's tool list, and keeps the server process alive across tool calls (with automatic reconnect on pipe errors and spill-backed truncation on oversized outputs). Set `required: true` on an `mcp_servers` entry to fail closed (exit 2) if that server fails to connect. Configured MCP tools are also shared across sharded audit runs; only `preflight` checks require a separate non-sharded task.
 
 ### Preflight checks
 
@@ -792,31 +794,40 @@ clausura/
         ci.rs                   # CI environment detection
         config.rs               # Layered config loader (YAML + CLI + env)
         context.rs              # Token budget tracking, context truncation, and archiving
+        eval.rs                 # Effect-oriented scenario & multi-model matrix harness
+        eventlog.rs             # Append-only run event log (JSONL)
         executor.rs             # Task lifecycle orchestrator
+        jev.rs                  # Pre-gating verifiers (TypeSafe Jev + LLM-as-a-Judge)
         logging.rs              # Structured logging (JSON or pretty)
+        markdown.rs             # Developer-friendly Markdown CI / PR report formatter
+        mcp.rs                  # Persistent stdio & Streamable HTTP/SSE MCP client
         provider.rs             # LLM provider (OpenAI/Anthropic/Custom + factory)
         risk.rs                 # Deterministic risk pre-scan for sharded audits
-        rules.rs                # Deterministic rule engine for gating
+        rules.rs                # Deterministic rule engine (wildcards + path globs)
         sarif.rs                # SARIF v2.1.0 output formatter
         shard.rs                # Shard planning, bisection, and manifests
+        skills.rs               # Progressive-disclosure review skill loader
         snapshot.rs             # Snapshot manager (save/restore)
-        tools.rs                # Tool sandbox (read_file, git_diff, shell_exec, list_files, grep)
+        suppression.rs          # Inline `clausura-ignore:` & `.clausura-baseline.json`
+        tools.rs                # Tool sandbox (read_file, git_diff, shell_exec, list_files, grep, report_finding)
         types.rs                # Core type definitions
     clausura-cli/               # CLI binary
       src/
         main.rs                 # CLI entry point (clap)
         commands/
           mod.rs                # Commands module
+          eval.rs               # clausura eval command
+          init.rs               # clausura init project scaffolding
           run.rs                # clausura run command
           snapshot.rs           # clausura snapshot command
   action.yml                    # GitHub Action definition
-  Dockerfile                    # Multi-stage Docker build (alpine, musl)
+  Dockerfile                    # Multi-arch Docker build (alpine, static musl)
   install.sh                    # Release install script
 ```
 
 ### Dependencies
 
-- **CLI**: clap (arg parsing), colored + atty (terminal output)
+- **CLI**: clap (arg parsing), colored (terminal output)
 - **Core**: tokio (async), serde/serde_json/serde_yaml (serialization), reqwest (HTTP), rusqlite (checkpoints), rmp-serde (binary serialization), regex-lite (grep pattern matching)
 - **LLM**: OpenAI-compatible chat completions API (works with OpenAI, DeepSeek, Groq, Ollama, etc.)
 

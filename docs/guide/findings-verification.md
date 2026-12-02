@@ -1,13 +1,24 @@
-# Findings Verification (System One Decision Model)
+# Findings Verification (System One Decision Model & LLM Judge)
 
 Findings verification is an optional, fail-open filter that runs **after the
 review agent produces findings and before the gating rules evaluate them**.
-Each finding is scored by a System One decision model — [TypeSafe
-Jev](https://typesafe.ai) — and findings whose calibrated probability of being
-genuine falls below a threshold are excluded from the gate.
+Each agent-produced finding is scored (`p ∈ [0, 1]`) by one of two pluggable
+backends, and findings below `verify.threshold` are excluded from the gate:
+
+1. **`provider: jev` (default)** — [TypeSafe Jev](https://typesafe.ai), a
+   non-generative System One decision model that returns calibrated
+   probabilities over the finding's `rule_id`, `severity`, `message`,
+   `evidence`, and `location`.
+2. **`provider: llm`** — an **LLM-as-a-Judge** verifier (`LlmJudgeVerifier`)
+   that inspects both the finding and surrounding source code lines
+   (`verify.context_lines`, default `15`) inside the workspace, using either
+   your main task provider/model or a dedicated `verify.vendor` + `verify.model`.
+
+Deterministic `preflight` findings bypass probabilistic verification and always
+proceed directly to gating.
 
 The goal is fewer false-positive CI blocks: the review LLM still does all
-open-ended analysis, and the decision model audits its output.
+open-ended analysis, and the verifier audits its output.
 
 ## Concepts
 
@@ -67,10 +78,20 @@ In CI, add `TYPESAFE_API_KEY` as a secret and pass it to the job:
 ### 2. Enable verification
 
 ```yaml
-# .clausura.yaml
+# Option A: System One decision model (TypeSafe Jev, default)
 task:
   verify:
     enabled: true
+    provider: jev
+    threshold: 0.5
+
+# Option B: LLM-as-a-Judge (inspects +/- 15 lines of surrounding source code;
+# reuses task.vendor / task.model unless verify.vendor / verify.model are set)
+task:
+  verify:
+    enabled: true
+    provider: llm
+    context_lines: 15
     threshold: 0.5
 ```
 
@@ -130,10 +151,13 @@ All fields under `task.verify`, every one optional:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `false` | Master switch. `CLAUSURA_VERIFY=1` overrides. |
+| `provider` | `jev` | Backend: `jev` (TypeSafe System One) or `llm` (LLM-as-a-Judge with source context). |
 | `threshold` | `0.5` | Keep-threshold on P(genuine), clamped to [0, 1]. |
-| `model` | `jev-latest` | Decision model id. |
-| `base_url` | `https://api.typesafe.ai` | API base URL; `/v1/systemone` is appended. Point at a gateway/proxy here. |
-| `api_key_env` | `TYPESAFE_API_KEY` | Name of the env var holding the key. |
+| `model` | `jev-latest` | Decision model id (`jev`) or judge model override (`llm`; defaults to `task.model`). |
+| `vendor` | (none) | Optional separate vendor config when `provider: llm` uses a dedicated judge provider. |
+| `context_lines` | `15` | Lines before and after `finding.location` sent to `provider: llm`. |
+| `base_url` | `https://api.typesafe.ai` | API base URL for `jev`; `/v1/systemone` is appended. Point at a gateway/proxy here. |
+| `api_key_env` | `TYPESAFE_API_KEY` | Name of the env var holding the `jev` API key. |
 | `timeout_secs` | `30` | Per-request timeout. |
 | `max_findings` | `100` | Cost guard: at most this many findings are verified per run; the rest pass through unverified. |
 
@@ -190,11 +214,8 @@ Either raise the cap or treat it as a signal the review is over-reporting.
 
 ## Limitations
 
-- Jev is early-access (launched 2026-09-15): single vendor, and its
-  calibration on *your* data is unverified until you measure it. Keep the
-  audit trail habit.
-- Verification judges the finding's internal consistency, not the code. It is
-  a complement to good prompts and gating rules, not a replacement.
+- **`provider: jev`** is early-access (launched 2026-09-15) and judges the finding's internal consistency (`message` + `evidence` + `location`), not surrounding repository files.
+- **`provider: llm`** inspects surrounding source lines (`context_lines`), trading higher per-finding token cost and latency for code-grounded false-positive filtering without requiring a third-party decision API key.
 - The feature is off by default and can be removed at any time by deleting
   the `verify` block — findings simply flow straight to the gate again.
 

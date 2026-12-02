@@ -1501,7 +1501,7 @@ impl Tool for ReportFindingTool {
             && !self
                 .allowed_rule_ids
                 .iter()
-                .any(|allowed| allowed == &finding.rule_id)
+                .any(|allowed| crate::rules::match_rule_pattern(allowed, &finding.rule_id))
         {
             let mut unique = self.allowed_rule_ids.clone();
             unique.sort();

@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - 'v*.*.*'
 
 jobs:
   build:
@@ -12,13 +12,17 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
+            compat_alias: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            compat_alias: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
+            compat_alias: ""
             os: macos-latest
           - target: aarch64-apple-darwin
+            compat_alias: ""
             os: macos-latest
 
     steps:
@@ -27,27 +31,29 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install cross-compilation deps (aarch64-linux)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+      - name: Install musl toolchain (Linux static build)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+          sudo apt-get install -y musl-tools
 
       - name: Build release
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package binary
         run: |
+          mkdir -p dist
           cd target/${{ matrix.target }}/release
-          tar czf clausura-${{ matrix.target }}.tar.gz clausura
-          mv clausura-${{ matrix.target }}.tar.gz ../../../
+          tar czf ../../../dist/clausura-${{ matrix.target }}.tar.gz clausura
+          if [ -n "${{ matrix.compat_alias }}" ]; then
+            cp ../../../dist/clausura-${{ matrix.target }}.tar.gz ../../../dist/clausura-${{ matrix.compat_alias }}.tar.gz
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: clausura-${{ matrix.target }}
-          path: clausura-${{ matrix.target }}.tar.gz
+          path: dist/clausura-*.tar.gz
 
   release:
     name: Create Release
@@ -79,13 +85,52 @@ jobs:
             checksums.txt
           generate_release_notes: true
 
+      - name: Update floating major tag (e.g. v1)
+        if: "contains(github.ref_name, '.') && !contains(github.ref_name, '-')"
+        run: |
+          MAJOR_TAG="${GITHUB_REF_NAME%%.*}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -fa "$MAJOR_TAG" -m "Release ${GITHUB_REF_NAME}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${MAJOR_TAG}" --force
+
   docker:
     name: Build Docker Image
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       packages: write
     steps:
       - uses: actions/checkout@v7
+
+      - name: Download Linux static binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: clausura-*-unknown-linux-musl
+          path: docker-bins
+
+      - name: Stage multi-arch binaries
+        run: |
+          mkdir -p docker-ctx/linux/amd64 docker-ctx/linux/arm64
+          find docker-bins -name 'clausura-x86_64-unknown-linux-musl.tar.gz' -exec tar xzf {} -C docker-ctx/linux/amd64 clausura \;
+          find docker-bins -name 'clausura-aarch64-unknown-linux-musl.tar.gz' -exec tar xzf {} -C docker-ctx/linux/arm64 clausura \;
+          test -x docker-ctx/linux/amd64/clausura && test -x docker-ctx/linux/arm64/clausura
+          cat > docker-ctx/Dockerfile <<'EOF'
+          FROM alpine:latest
+          RUN apk add --no-cache ca-certificates git
+          LABEL org.opencontainers.image.source="https://github.com/liuyanghejerry/Clausura"
+          ARG TARGETPLATFORM
+          COPY ${TARGETPLATFORM}/clausura /usr/local/bin/clausura
+          WORKDIR /workspace
+          ENTRYPOINT ["/usr/local/bin/clausura"]
+          CMD ["--help"]
+          EOF
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
         uses: docker/login-action@v4
@@ -94,10 +139,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build and push (linux/amd64, linux/arm64)
         uses: docker/build-push-action@v7
         with:
+          context: docker-ctx
           push: true
+          platforms: linux/amd64,linux/arm64
           tags: |
             ghcr.io/liuyanghejerry/clausura:${{ github.ref_name }}
             ghcr.io/liuyanghejerry/clausura:latest

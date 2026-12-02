@@ -80,7 +80,7 @@ scenarios:
         min_findings: 1
     runs: 1
     variants:
-      - name: sharded
+      - name: default
       - name: monolithic
         config_overrides:
           task:

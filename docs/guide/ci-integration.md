@@ -19,13 +19,10 @@ When detected, Clausura gathers repository, PR number, commit SHA, and branch co
 ### Complete PR workflow
 
 Copy [`examples/github-actions-review.yml`](../../examples/github-actions-review.yml)
-to `.github/workflows/clausura.yml`. The updated Action and `--base` CLI option
-require a release containing these changes (after v1.7.0); until released,
-build this branch and use the direct-binary steps below.
+to `.github/workflows/clausura.yml`:
 
 ```yaml
 # Copy to .github/workflows/clausura.yml in the repository to review.
-# Use an Action ref and binary release containing --base (after v1.7.0).
 name: Clausura Review
 on: [pull_request]
 permissions:

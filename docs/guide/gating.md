@@ -8,26 +8,35 @@ Each rule defines a threshold: "for findings matching this ID at this severity o
 
 ```
 For each gating rule:
-  1. Collect findings where finding.rule_id == rule.rule
-  2. Filter to those where finding.severity >= rule.min_severity
-  3. Count remaining → N
-  4. If N > rule.max_findings → apply rule.action
+  1. Collect findings where finding.rule_id matches rule.rule (exact or `*` wildcard)
+  2. Filter by optional `paths` (include) and `exclude_paths` (exclude) globs
+  3. Filter to those where finding.severity >= rule.min_severity
+  4. Count remaining → N
+  5. If N > rule.max_findings → apply rule.action
 ```
 
 ## Rule Schema
 
 ```yaml
 gating:
-  - rule: sql-injection            # Rule ID (matches finding.rule_id)
+  - rule: sql-injection            # Rule ID or `*` wildcard (e.g. `lsp-*`, `*`)
     description: "No SQL injection" # Human-readable description
     min_severity: error            # Severity threshold: hint | info | warning | error
     max_findings: 0                # Maximum allowed count
     action: fail                   # fail | warn | ignore
+    paths: ["src/**"]              # Optional include path globs
+    exclude_paths: ["tests/**"]    # Optional exclude path globs
 ```
 
 ### `rule`
 
-The rule ID. This must match the `rule_id` in the LLM's findings output. If no findings have a matching `rule_id`, the count is 0 (rule passes).
+The rule ID or `*` wildcard pattern (such as `sql-injection`, `lsp-*`, `*secret*`, or `*`). If no findings match `rule` (and optional path globs), the count is 0 (rule passes).
+
+### `paths` and `exclude_paths`
+
+Optional file-glob filters supporting `**` (cross-directory), `*` (single path segment), and `?`:
+- `paths`: when non-empty, only findings whose `location.file` matches at least one pattern are counted (findings without a `location` do not match).
+- `exclude_paths`: findings whose `location.file` matches any pattern are excluded from this rule's count.
 
 ### `min_severity`
 
@@ -196,9 +205,13 @@ prompt_template: |
 
 3. **Keep rule_ids stable.** If you rename a `rule_id` in your prompt, update the corresponding gating rule at the same time. Mismatched `rule_id`s silently produce zero-count matches.
 
-4. **One rule per concern.** Avoid compound rules like "check-for-sql-injection-and-xss". The rule engine matches by exact `rule_id`, so each concern needs its own rule.
+4. **One rule per concern (plus catch-all wildcards).** Give distinct issue categories specific `rule_id`s (`sql-injection`, `xss`) so violation reports stay actionable, and optionally add a wildcard rule (e.g., `rule: "*"`, `min_severity: error`, `max_findings: 0`) or prefix rule (`rule: "lsp-*"`) as a catch-all safety net.
 
-5. **Review SARIF for un-gated findings.** Findings with `rule_id`s that have no matching gating rule appear in the SARIF output but don't affect the verdict. Regularly review SARIF to see if you're missing gates for important issue types.
+5. **Use inline suppressions and baselines for incremental adoption.**
+   - Suppress audited false positives in code with `// clausura-ignore: <rule_id[,rule_id]|*> -- <reason>` (trailing comment on the same line or standalone comment on the line immediately above).
+   - Snapshot existing legacy debt with `clausura run --write-baseline .clausura-baseline.json`, then pass `--baseline .clausura-baseline.json` in CI so gates block only newly introduced issues.
+
+6. **Review SARIF for un-gated findings.** Findings with `rule_id`s that have no matching gating rule appear in the SARIF output but don't affect the verdict. Regularly review SARIF to see if you're missing gates for important issue types.
 
 ## Next
 

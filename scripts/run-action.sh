@@ -6,12 +6,14 @@ report_dir="$(mktemp -d "$RUNNER_TEMP/clausura-report.XXXXXX")"
 printf 'report-dir=%s\n' "$report_dir" >> "$GITHUB_OUTPUT"
 args=(run --config "$INPUT_CONFIG" --output "$report_dir/output.sarif" --summary "$report_dir/summary.json" --markdown "$report_dir/summary.md")
 if [[ -n "${INPUT_BASE:-}" ]]; then args+=(--base "$INPUT_BASE"); fi
+if [[ -n "${INPUT_BASELINE:-}" ]]; then args+=(--baseline "$INPUT_BASELINE"); fi
 # Omitted Action inputs must not mask the caller's YAML or environment values.
 if [[ -n "${INPUT_API_KEY:-}" ]]; then export CLAUSURA_API_KEY="$INPUT_API_KEY"; fi
 if [[ -n "${INPUT_MODEL:-}" ]]; then export CLAUSURA_MODEL="$INPUT_MODEL"; fi
 if [[ -n "${INPUT_VENDOR:-}" ]]; then export CLAUSURA_VENDOR="$INPUT_VENDOR"; fi
 if [[ -n "${INPUT_TOKEN_BUDGET:-}" ]]; then export CLAUSURA_TOKEN_BUDGET="$INPUT_TOKEN_BUDGET"; fi
 if [[ -n "${INPUT_TIMEOUT:-}" ]]; then export CLAUSURA_TIMEOUT="$INPUT_TIMEOUT"; fi
+if [[ -n "${INPUT_MAX_ITERATIONS:-}" ]]; then export CLAUSURA_MAX_ITERATIONS="$INPUT_MAX_ITERATIONS"; fi
 
 set +e
 clausura "${args[@]}" 2>&1 | tee "$report_dir/run.log"
@@ -70,8 +72,12 @@ def request(method, url, payload=None):
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode())
 
-comments = request("GET", f"{api}/repos/{repo}/issues/{pr_num}/comments?per_page=100")
-existing = next((c["id"] for c in comments if marker in (c.get("body") or "")), None)
+existing = None
+for page in range(1, 11):
+    comments = request("GET", f"{api}/repos/{repo}/issues/{pr_num}/comments?per_page=100&page={page}")
+    existing = next((c["id"] for c in comments if marker in (c.get("body") or "")), None)
+    if existing or len(comments) < 100:
+        break
 if existing:
     request("PATCH", f"{api}/repos/{repo}/issues/comments/{existing}", {"body": body_text})
 else:

@@ -893,6 +893,10 @@ pub struct McpServerConfig {
     /// Optional HTTP headers sent with remote MCP requests (supports `${ENV_VAR}` expansion).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub headers: std::collections::HashMap<String, String>,
+    /// When true, failing to connect or discover tools on this server aborts
+    /// the run (exit code 2) instead of logging a warning and continuing.
+    #[serde(default)]
+    pub required: bool,
 }
 
 /// A preflight check — an MCP tool call that runs *before* the agent loop.

@@ -1,5 +1,4 @@
 # Copy to .github/workflows/clausura.yml in the repository to review.
-# Use an Action ref and binary release containing --base (after v1.7.0).
 name: Clausura Review
 on: [pull_request]
 permissions:

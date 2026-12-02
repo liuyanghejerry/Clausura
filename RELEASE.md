@@ -7,9 +7,9 @@ Trigger phrase: `release`, `发包`, `bump version`, `发布`
 ```
 git tag vX.Y.Z → push
   → Release workflow triggered (release.yml)
-    ├── build (4 targets: x86_64/aarch64 linux + macos)
-    ├── release (GitHub Release + artifacts)
-    ├── docker (ghcr.io)
+    ├── build (4 static/native targets: x86_64/aarch64 linux-musl +gnu aliases + macos)
+    ├── release (GitHub Release + checksums + floating vX major tag update)
+    ├── docker (ghcr.io multi-arch: linux/amd64, linux/arm64)
     └── publish (crates.io: core → sleep 30s → cli)
 ```
 

@@ -61,6 +61,7 @@ const MAX_RECOVERY_RETRIES: usize = 2;
 async fn recover_findings_json(
     contract: &TaskContract,
     provider: &dyn Provider,
+    tools: &ToolRegistry,
     messages: &mut Vec<Message>,
     start: &Instant,
     running_tokens: &mut u64,
@@ -85,7 +86,7 @@ async fn recover_findings_json(
             });
         }
         messages.push(Message::new(Role::User, findings_retry_prompt(&last_err)));
-        let retry = match call_llm_no_tools(provider, messages, event_log).await {
+        let retry = match call_llm_no_tools(provider, tools, messages, event_log).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = format!("corrective call failed: {e}");
@@ -221,11 +222,22 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
                 break_reason = Some(IncompleteReason::ContextLimit);
                 break;
             }
-            continue;
         }
 
-        let response = match call_llm(config.provider, config.tools, &messages, config.event_log)
-            .await
+        // On the final iteration (when `max_iterations >= 3` and the previous
+        // turn already issued the final-iteration wrap-up notice), forbid tool
+        // invocations so the model synthesizes its JSON findings instead of
+        // burning the last turn on one more tool call.
+        let is_final_wrapup = max_iterations >= 3 && _iteration + 1 == max_iterations;
+
+        let response = match dispatch_turn(
+            config.provider,
+            config.tools,
+            &messages,
+            config.event_log,
+            is_final_wrapup,
+        )
+        .await
         {
             Ok(resp) => resp,
             Err(e) if is_context_overflow_err(&e) => {
@@ -253,9 +265,18 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
                 )
                 .await
                 {
+                    break_reason = Some(IncompleteReason::ContextLimit);
                     break;
                 }
-                match call_llm(config.provider, config.tools, &messages, config.event_log).await {
+                match dispatch_turn(
+                    config.provider,
+                    config.tools,
+                    &messages,
+                    config.event_log,
+                    is_final_wrapup,
+                )
+                .await
+                {
                     Ok(resp) => resp,
                     Err(e2) if is_context_overflow_err(&e2) => {
                         tracing::warn!(
@@ -319,6 +340,7 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
                             recover_findings_json(
                                 config.contract,
                                 config.provider,
+                                config.tools,
                                 &mut messages,
                                 &start,
                                 &mut running_tokens,
@@ -575,6 +597,7 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
         match recover_findings_json(
             config.contract,
             config.provider,
+            config.tools,
             &mut messages,
             &start,
             &mut running_tokens,
@@ -627,30 +650,51 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
 /// rule IDs and the exact findings JSON schema so models do not drift on
 /// `rule_id` names or severity labels. Tool schemas are passed natively via
 /// the provider's `tools` API parameter rather than duplicated in text.
-fn build_system_prompt(contract: &TaskContract, has_report_finding: bool) -> String {
+fn format_rule_line(out: &mut String, rule: &crate::types::GateRule) {
     use std::fmt::Write;
+    let min_sev = match rule.min_severity {
+        crate::types::Severity::Hint => "hint",
+        crate::types::Severity::Info => "info",
+        crate::types::Severity::Warning => "warning",
+        crate::types::Severity::Error => "error",
+    };
+    if rule.description.is_empty() {
+        let _ = writeln!(out, "- `{}` (min_severity: {})", rule.rule_id, min_sev);
+    } else {
+        let _ = writeln!(
+            out,
+            "- `{}` (min_severity: {}): {}",
+            rule.rule_id, min_sev, rule.description
+        );
+    }
+}
+
+fn build_system_prompt(contract: &TaskContract, has_report_finding: bool) -> String {
     let mut prompt = contract.prompt_template.clone();
 
     if !contract.gating_rules.is_empty() {
-        prompt.push_str("\n\nConfigured gating rules (use these EXACT `rule_id` values for matching issues — do not invent synonyms):\n");
+        let mut exact_rules = Vec::new();
+        let mut wildcard_rules = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for rule in &contract.gating_rules {
             if seen.insert(rule.rule_id.as_str()) {
-                let min_sev = match rule.min_severity {
-                    crate::types::Severity::Hint => "hint",
-                    crate::types::Severity::Info => "info",
-                    crate::types::Severity::Warning => "warning",
-                    crate::types::Severity::Error => "error",
-                };
-                if rule.description.is_empty() {
-                    let _ = writeln!(prompt, "- `{}` (min_severity: {})", rule.rule_id, min_sev);
+                if rule.rule_id.contains('*') {
+                    wildcard_rules.push(rule);
                 } else {
-                    let _ = writeln!(
-                        prompt,
-                        "- `{}` (min_severity: {}): {}",
-                        rule.rule_id, min_sev, rule.description
-                    );
+                    exact_rules.push(rule);
                 }
+            }
+        }
+        if !exact_rules.is_empty() {
+            prompt.push_str("\n\nConfigured gating rules (use these EXACT `rule_id` values for matching issues — do not invent synonyms):\n");
+            for rule in exact_rules {
+                format_rule_line(&mut prompt, rule);
+            }
+        }
+        if !wildcard_rules.is_empty() {
+            prompt.push_str("\n\nWildcard gating patterns (use a concrete, descriptive kebab-case `rule_id` matching the pattern — do NOT emit literal `*`):\n");
+            for rule in wildcard_rules {
+                format_rule_line(&mut prompt, rule);
             }
         }
     }
@@ -687,6 +731,20 @@ fn is_readonly_tool(name: &str) -> bool {
     )
 }
 
+async fn dispatch_turn(
+    provider: &dyn Provider,
+    tools: &ToolRegistry,
+    messages: &[Message],
+    event_log: Option<&EventLog>,
+    forbid_tool_calls: bool,
+) -> Result<crate::types::ChatResponse, ProviderError> {
+    if forbid_tool_calls {
+        call_llm_no_tools(provider, tools, messages, event_log).await
+    } else {
+        call_llm(provider, tools, messages, event_log).await
+    }
+}
+
 /// Dispatch one LLM request with tool definitions, recording the full
 /// request and response in the run event log when present.
 async fn call_llm(
@@ -695,28 +753,32 @@ async fn call_llm(
     messages: &[Message],
     event_log: Option<&EventLog>,
 ) -> Result<crate::types::ChatResponse, ProviderError> {
-    call_llm_with_defs(
-        provider,
-        tools.list_definitions().as_slice(),
-        messages,
-        event_log,
-    )
-    .await
+    if let Some(log) = event_log {
+        log.append(&RunEvent::LlmRequest {
+            messages: messages.to_vec(),
+        });
+    }
+    let response = provider
+        .chat_with_tools(messages, tools.list_definitions().as_slice())
+        .await?;
+    if let Some(log) = event_log {
+        log.append(&RunEvent::LlmResponse {
+            message: response.message.clone(),
+            usage: response.usage.clone(),
+            finish_reason: response.finish_reason.clone(),
+            tool_calls: response.tool_calls.clone(),
+        });
+    }
+    Ok(response)
 }
 
-/// Dispatch a tool-less LLM request (used for corrective findings JSON
-/// recovery so the model cannot spend its recovery turn calling more tools).
+/// Dispatch a synthesis/recovery LLM request with tool invocations disabled
+/// (`tool_choice = "none"` on OpenAI-compatible providers, empty `tools` on
+/// Anthropic) so the model cannot spend its wrap-up or recovery turn calling
+/// more tools even when earlier messages contain tool history.
 async fn call_llm_no_tools(
     provider: &dyn Provider,
-    messages: &[Message],
-    event_log: Option<&EventLog>,
-) -> Result<crate::types::ChatResponse, ProviderError> {
-    call_llm_with_defs(provider, &[], messages, event_log).await
-}
-
-async fn call_llm_with_defs(
-    provider: &dyn Provider,
-    tool_defs: &[crate::types::ToolDef],
+    tools: &ToolRegistry,
     messages: &[Message],
     event_log: Option<&EventLog>,
 ) -> Result<crate::types::ChatResponse, ProviderError> {
@@ -725,7 +787,9 @@ async fn call_llm_with_defs(
             messages: messages.to_vec(),
         });
     }
-    let response = provider.chat_with_tools(messages, tool_defs).await?;
+    let response = provider
+        .chat_without_tool_calls(messages, tools.list_definitions().as_slice())
+        .await?;
     if let Some(log) = event_log {
         log.append(&RunEvent::LlmResponse {
             message: response.message.clone(),
@@ -4139,5 +4203,186 @@ mod tests {
         assert!(tool_msgs[1].content.contains("beta content"));
         assert_eq!(tool_msgs[2].tool_call_id.as_deref(), Some("c_c"));
         assert!(tool_msgs[2].content.contains("gamma content"));
+    }
+
+    #[test]
+    fn test_build_system_prompt_separates_wildcard_gating_rules() {
+        let mut contract = test_contract();
+        contract.gating_rules = vec![
+            crate::types::GateRule {
+                rule_id: "sql-injection".into(),
+                description: "Block SQLi".into(),
+                min_severity: crate::types::Severity::Error,
+                max_findings: 0,
+                action: crate::types::GateAction::Fail,
+                paths: vec![],
+                exclude_paths: vec![],
+            },
+            crate::types::GateRule {
+                rule_id: "sec-*".into(),
+                description: "Security rules".into(),
+                min_severity: crate::types::Severity::Warning,
+                max_findings: 0,
+                action: crate::types::GateAction::Fail,
+                paths: vec![],
+                exclude_paths: vec![],
+            },
+        ];
+        let prompt = build_system_prompt(&contract, false);
+        assert!(prompt.contains("EXACT `rule_id` values"));
+        assert!(prompt.contains("`sql-injection`"));
+        assert!(prompt.contains("Wildcard gating patterns"));
+        assert!(prompt.contains("`sec-*`"));
+        assert!(prompt.contains("do NOT emit literal `*`"));
+    }
+
+    #[tokio::test]
+    async fn test_proactive_truncation_does_not_steal_iteration() {
+        let (_tmp, root) = setup_agent_env();
+        let tools = default_tools(root.clone(), &[], 120, &[], None);
+
+        let mut contract = test_contract();
+        contract.token_budget = 10000;
+        contract.max_iterations = 3;
+
+        let tc = ToolCall {
+            id: "call_1".into(),
+            name: "git_diff".into(),
+            arguments: serde_json::json!({}),
+        };
+
+        let mut mock = MockProvider::new("test-model");
+        // All 3 iterations execute real LLM turns despite initial proactive truncation.
+        for i in 0..2 {
+            mock.add_response(ChatResponse {
+                message: Message::new(Role::Assistant, format!("Step {i}")),
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                },
+                finish_reason: FinishReason::ToolCalls,
+                tool_calls: Some(vec![tc.clone()]),
+            });
+        }
+        mock.add_response(ChatResponse {
+            message: Message::new(Role::Assistant, r#"{"findings": []}"#),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                total_tokens: 15,
+            },
+            finish_reason: FinishReason::Stop,
+            tool_calls: None,
+        });
+
+        let result = run_agent_loop(AgentConfig {
+            contract: &contract,
+            provider: &mock,
+            tools: &tools,
+            initial_messages: vec![Message::new(Role::User, "x".repeat(40000))],
+            workspace_root: root,
+            snapshot_mgr: None,
+            event_log: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            !result.truncated,
+            "proactive truncation must not steal an iteration from max_iterations"
+        );
+        assert_eq!(result.incomplete_reason, None);
+    }
+
+    #[tokio::test]
+    async fn test_final_iteration_forbids_tool_calls() {
+        struct RecordingProvider {
+            modes: std::sync::Mutex<Vec<&'static str>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for RecordingProvider {
+            async fn chat(
+                &self,
+                _messages: &[Message],
+            ) -> Result<ChatResponse, crate::types::ProviderError> {
+                self.modes.lock().unwrap().push("chat");
+                Ok(ChatResponse {
+                    message: Message::new(Role::Assistant, r#"{"findings": []}"#),
+                    usage: Usage::default(),
+                    finish_reason: FinishReason::Stop,
+                    tool_calls: None,
+                })
+            }
+            async fn chat_with_tools(
+                &self,
+                _messages: &[Message],
+                _tools: &[crate::types::ToolDef],
+            ) -> Result<ChatResponse, crate::types::ProviderError> {
+                self.modes.lock().unwrap().push("with_tools");
+                Ok(ChatResponse {
+                    message: Message::new(Role::Assistant, "reading..."),
+                    usage: Usage::default(),
+                    finish_reason: FinishReason::ToolCalls,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "c1".into(),
+                        name: "list_files".into(),
+                        arguments: serde_json::json!({"path": "."}),
+                    }]),
+                })
+            }
+            async fn chat_without_tool_calls(
+                &self,
+                _messages: &[Message],
+                tools: &[crate::types::ToolDef],
+            ) -> Result<ChatResponse, crate::types::ProviderError> {
+                assert!(
+                    !tools.is_empty(),
+                    "tool defs should be forwarded for tool_choice=none compatibility"
+                );
+                self.modes.lock().unwrap().push("without_tool_calls");
+                Ok(ChatResponse {
+                    message: Message::new(Role::Assistant, r#"{"findings": []}"#),
+                    usage: Usage::default(),
+                    finish_reason: FinishReason::Stop,
+                    tool_calls: None,
+                })
+            }
+            fn count_tokens(&self, text: &str) -> u64 {
+                (text.len() / 4).max(1) as u64
+            }
+            fn model(&self) -> &str {
+                "rec"
+            }
+            fn vendor(&self) -> &str {
+                "openai"
+            }
+        }
+
+        let (_tmp, root) = setup_agent_env();
+        let tools = default_tools(root.clone(), &[], 120, &[], None);
+        let mut contract = test_contract();
+        contract.max_iterations = 3;
+        let provider = RecordingProvider {
+            modes: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let result = run_agent_loop(AgentConfig {
+            contract: &contract,
+            provider: &provider,
+            tools: &tools,
+            initial_messages: vec![Message::new(Role::User, "Review")],
+            workspace_root: root,
+            snapshot_mgr: None,
+            event_log: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(!result.truncated);
+        assert_eq!(
+            *provider.modes.lock().unwrap(),
+            vec!["with_tools", "with_tools", "without_tool_calls"]
+        );
     }
 }
