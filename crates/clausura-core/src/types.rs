@@ -234,6 +234,8 @@ pub enum IncompleteReason {
     Timeout,
     /// The final answer was not parseable findings JSON.
     MalformedJson,
+    /// One or more shards did not complete their review.
+    ShardIncomplete,
     /// Any other abnormal finish reason.
     Other,
 }
@@ -249,6 +251,7 @@ impl IncompleteReason {
             IncompleteReason::ContentFilter => "content_filter",
             IncompleteReason::Timeout => "timeout",
             IncompleteReason::MalformedJson => "malformed_json",
+            IncompleteReason::ShardIncomplete => "shard_incomplete",
             IncompleteReason::Other => "other",
         }
     }

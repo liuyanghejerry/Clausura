@@ -87,24 +87,32 @@ export CLAUSURA_API_KEY=sk-ant-...
 
 ```yaml
 task:
-  model: deepseek-chat
+  model: deepseek-flash
   vendor: deepseek
+  max_output_tokens: 49152  # starting point for a large PR
 ```
 
-Uses DeepSeek's OpenAI-compatible endpoint at `https://api.deepseek.com/v1`.
-
-| Model | Notes |
-|-------|-------|
-| `deepseek-chat` | General purpose; alias tracks the current V-series release |
-| `deepseek-reasoner` | Reasoning model; alias tracks the current R-series release |
-
-For pinned versions (e.g. `deepseek/deepseek-v4-pro` or
-`deepseek/deepseek-v4.1-flash`), route through OpenRouter.
+The preset uses DeepSeek's official endpoint at `https://api.deepseek.com/v1`.
+Flash supports a 1M-token context window and up to 384K output tokens per
+response. `task.max_output_tokens` sets the limit for each response, including
+reasoning tokens. Leaving it unset uses the endpoint's default, currently
+64K in the default thinking mode.
+[Model specifications](https://api-docs.deepseek.com/quick_start/pricing/) ·
+[Chat completions API](https://api-docs.deepseek.com/api/create-chat-completion/)
 
 Set the API key:
 
 ```bash
 export CLAUSURA_API_KEY=sk-...
+```
+
+To read an existing `DEEPSEEK_API_KEY`, use the object form of the preset:
+
+```yaml
+vendor:
+  type: openai_compatible
+  base_url: https://api.deepseek.com/v1
+  api_key_env: DEEPSEEK_API_KEY
 ```
 
 ### 4. Groq

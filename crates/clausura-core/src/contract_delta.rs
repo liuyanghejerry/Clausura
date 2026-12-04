@@ -60,7 +60,7 @@ pub async fn extract_contract_deltas(
 
     let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
     let timeout = Duration::from_secs(timeout_secs.max(5));
-    let mut handles = Vec::new();
+    let mut workers = tokio::task::JoinSet::new();
 
     for (idx, shard) in shards.iter().enumerate() {
         // Skip shards that only touch tests or documentation.
@@ -71,7 +71,7 @@ pub async fn extract_contract_deltas(
         let provider = Arc::clone(&provider);
         let sem = Arc::clone(&sem);
 
-        handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             let _permit = match sem.acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => return (idx, Vec::new(), Usage::default()),
@@ -103,14 +103,14 @@ pub async fn extract_contract_deltas(
                     (idx, Vec::new(), usage)
                 }
             }
-        }));
+        });
     }
 
     let mut per_shard: Vec<(usize, Vec<ContractDelta>)> = Vec::new();
     let mut total_usage = Usage::default();
 
-    for handle in handles {
-        if let Ok((idx, deltas, usage)) = handle.await {
+    while let Some(joined) = workers.join_next().await {
+        if let Ok((idx, deltas, usage)) = joined {
             total_usage.input_tokens += usage.input_tokens;
             total_usage.output_tokens += usage.output_tokens;
             total_usage.total_tokens += usage.total_tokens;

@@ -532,7 +532,11 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
                 }
             }
             FinishReason::Length => {
-                // Fall-through below marks the result truncated.
+                tracing::warn!(
+                    output_tokens = response.usage.output_tokens,
+                    max_output_tokens = ?config.contract.max_output_tokens,
+                    "model reached its output limit; check task.max_output_tokens"
+                );
                 break_reason = Some(IncompleteReason::Length);
                 break;
             }
