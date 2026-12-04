@@ -477,17 +477,92 @@ pub struct ShardBudget {
     pub timeout_secs: Option<u64>,
 }
 
+/// Activation policy for sharded PR review.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardingMode {
+    /// Always run the sharded path (default when `sharding:` is configured).
+    #[default]
+    Always,
+    /// Run single-task fast inline review when net diff fits under the auto
+    /// threshold, and automatically promote to sharded review above it.
+    Auto,
+    /// Explicitly disable sharding (including implicit `--base` auto-sharding).
+    Off,
+}
+
+/// Configuration for deterministic 1-hop unchanged-caller blast-radius lookup.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BlastRadiusConfig {
+    /// Enable 1-hop reverse lookup of modified symbols across unchanged files.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Max modified symbols to look up per shard. Default 12.
+    #[serde(default = "default_max_symbols_per_shard")]
+    pub max_symbols_per_shard: usize,
+    /// Max unchanged call-site snippets attached per modified symbol. Default 5.
+    #[serde(default = "default_max_callers_per_symbol")]
+    pub max_callers_per_symbol: usize,
+}
+
+impl Default for BlastRadiusConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_symbols_per_shard: default_max_symbols_per_shard(),
+            max_callers_per_symbol: default_max_callers_per_symbol(),
+        }
+    }
+}
+
+/// Configuration for Pass-1 concurrent objective contract-delta extraction
+/// across multi-shard PR audits.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ContractSummaryConfig {
+    /// Enable Pass-1 objective contract-delta extraction when `shards.len() >= 2`.
+    /// Default true; fail-open on provider/parse errors.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional lighter/faster model override for Pass-1 extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Per-call timeout in seconds for Pass-1 extraction. Default 60.
+    #[serde(default = "default_contract_summary_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for ContractSummaryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: None,
+            timeout_secs: default_contract_summary_timeout_secs(),
+        }
+    }
+}
+
 /// Sharding configuration. Presence of this section switches `clausura run`
-/// to the sharded audit path: per-file diffs are grouped into bounded
-/// shards, each reviewed by its own agent run, and the findings are
-/// aggregated through the gating rules.
+/// to the sharded audit path (or adaptive auto-sharding when `mode: auto`):
+/// per-file diffs are filtered, grouped by directory/affinity into bounded
+/// shards, enriched with PR intent, topology tree, 1-hop blast radius, and
+/// optional Pass-1 contract deltas, then reviewed and aggregated through the
+/// deterministic gating rules.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ShardingConfig {
+    /// Activation mode: `always` (default when configured), `auto`, or `off`.
+    #[serde(default)]
+    pub mode: ShardingMode,
     /// Base ref to diff against; resolved via `git merge-base`.
     pub base: String,
     /// Optional path filters (as passed to `git diff -- <path>...`).
     #[serde(default)]
     pub paths: Vec<String>,
+    /// Byte threshold above which `mode: auto` promotes to sharded review. Default 40 KiB.
+    #[serde(default = "default_auto_threshold_bytes")]
+    pub auto_threshold_bytes: usize,
+    /// File-count threshold above which `mode: auto` promotes to sharded review. Default 6.
+    #[serde(default = "default_auto_threshold_files")]
+    pub auto_threshold_files: usize,
     /// Byte budget per shard's combined diffs. Default 128 KiB.
     #[serde(default = "default_max_diff_bytes")]
     pub max_diff_bytes: usize,
@@ -512,6 +587,74 @@ pub struct ShardingConfig {
     /// Max shards executed concurrently. Default 1 (serial).
     #[serde(default = "default_shard_concurrency")]
     pub concurrency: usize,
+    /// Skip common lockfiles, minified bundles, snapshots, and binary diffs. Default true.
+    #[serde(default = "default_true")]
+    pub ignore_lockfiles: bool,
+    /// Additional workspace-relative path globs excluded from shard planning.
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    /// Include PR title/body/commits + annotated directory tree in shard briefing. Default true.
+    #[serde(default = "default_true")]
+    pub pr_context: bool,
+    /// Deterministic 1-hop unchanged-caller impact lookup.
+    #[serde(default)]
+    pub blast_radius: BlastRadiusConfig,
+    /// Pass-1 concurrent objective contract-delta extraction across multi-shard PRs.
+    #[serde(default)]
+    pub contract_summary: ContractSummaryConfig,
+    /// Optional content-addressed shard cache directory for incremental re-reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for ShardingConfig {
+    fn default() -> Self {
+        Self {
+            mode: ShardingMode::Always,
+            base: String::new(),
+            paths: Vec::new(),
+            auto_threshold_bytes: default_auto_threshold_bytes(),
+            auto_threshold_files: default_auto_threshold_files(),
+            max_diff_bytes: default_max_diff_bytes(),
+            max_files_per_shard: default_max_files_per_shard(),
+            max_splits: default_max_splits(),
+            context_lines: default_shard_context_lines(),
+            per_shard: ShardBudget::default(),
+            on_shard_incomplete: ShardIncompletePolicy::Bisect,
+            risk_patterns: std::collections::BTreeMap::new(),
+            concurrency: default_shard_concurrency(),
+            ignore_lockfiles: true,
+            exclude_paths: Vec::new(),
+            pr_context: true,
+            blast_radius: BlastRadiusConfig::default(),
+            contract_summary: ContractSummaryConfig::default(),
+            cache_dir: None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_auto_threshold_bytes() -> usize {
+    40 * 1024
+}
+
+fn default_auto_threshold_files() -> usize {
+    6
+}
+
+fn default_max_symbols_per_shard() -> usize {
+    12
+}
+
+fn default_max_callers_per_symbol() -> usize {
+    5
+}
+
+fn default_contract_summary_timeout_secs() -> u64 {
+    60
 }
 
 fn default_shard_concurrency() -> usize {

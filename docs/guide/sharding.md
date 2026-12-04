@@ -8,33 +8,50 @@ finish.
 
 ## How it works
 
-Adding a `sharding:` section to `.clausura.yaml` switches `clausura run` to
-the sharded path:
+Adding a `sharding:` section to `.clausura.yaml` (or passing `--base <ref>` on a
+large PR exceeding 128 KiB / 12 reviewable files) runs the Sharded Review v2
+pipeline:
 
-1. **Collect** — a single `git diff --unified=<context_lines>` between
-   `git merge-base <base> HEAD` and `HEAD` is split into per-file diffs
-   (skipping `.clausura*` files).
-2. **Pre-scan** — a deterministic regex scanner (`risk.rs`) flags candidate
-   hotspots on added lines: new routes, SQL statements, string-built SQL,
-   request-body entry points, filesystem access, auth checks, logging, and
-   process execution. No LLM calls.
-3. **Plan** — files are grouped into shards under `max_diff_bytes` /
+1. **Collect & Sieve** — a single `git diff -M --no-ext-diff --unified=<context_lines>`
+   between `git merge-base <base> HEAD` and `HEAD` is split into per-file diffs.
+   A deterministic noise sieve filters lockfiles (`ignore_lockfiles: true`),
+   generated/minified/binary files, pure 100% renames, `exclude_paths`, and
+   files outside all configured `gating_rules` path scopes before sharding.
+2. **Bidirectional Pre-scan** — a deterministic regex scanner (`risk.rs`) flags
+   candidate hotspots on both *added* lines (routes, SQL, string-built SQL,
+   request-body, filesystem, auth, logging, exec, crypto) and *deleted* security
+   guards (`removed-auth`, `removed-validation`, `removed-tenant-scope`,
+   suppressed when a matching guard is re-added in the same hunk).
+3. **Pre-split & Affinity Packing** — oversized files (`> max_diff_bytes`) are
+   proactively split along hunk boundaries with a compact top-of-file header
+   skeleton attached (imports/types/middleware). Remaining files are separated
+   into Production vs. Test pools, clustered by import/module affinity, and
+   packed bottom-up by directory subtree under `max_diff_bytes` /
    `max_files_per_shard` (default 128 KiB / 8 files).
-4. **Review** — each shard runs its own bounded agent loop (serially by
-   default, or up to `concurrency` shards in parallel with shared rate-limit
-   backoff). The initial message contains the shard manifest (file, changed
-   lines, diff bytes, risk tags, candidate hotspots, and a compact list of
-   all changed files in the PR) plus the diffs themselves — inline, so no
-   tool round-trips are needed just to read the input. Completed shards are
-   checkpointed to disk so `--resume` skips already-finished shards.
-5. **Retry** — a shard that ends incomplete (`context_limit`,
-   `iteration_limit`, `token_cap`, `length`, `timeout`) is bisected — by file
-   list, or by hunk boundaries for a single oversized file — and both halves
-   are re-run, up to `max_splits` times.
-6. **Aggregate** — findings from all shards are deduplicated by `rule_id`,
-   normalized file path, and overlapping/adjacent line ranges (backfilling
-   missing evidence) and evaluated against the normal gating rules; SARIF
-   and a run summary are written.
+4. **Shared PR Context (`messages[1]`, Prompt-Cache Friendly)** — built once
+   byte-identically across all shards:
+   - **PR Intent Brief** (`<untrusted_pr_context>`): PR title, description,
+     labels, and commit subjects from GitHub/GitLab CI or `git log`, fenced
+     against prompt injection.
+   - **PR Topology Tree**: annotated directory diffstat tree (`[New/Mod/Del/Ren +A/-D]`,
+     risk tags, auto-folding large non-hotspot directories).
+   - **Pass-1 Contract Deltas** (enabled by default when `shards >= 2`): fast,
+     no-tool factual extraction of cross-file signature/behavior deltas
+     (fail-open; configurable via `contract_summary`).
+   - **Preflight Summary**: configured `preflight` MCP checks run once per PR
+     before shard dispatch, and their deterministic findings are merged into
+     final gating.
+5. **1-Hop Blast Radius & Risk-Tiered Review (`messages[2]`)** — for each shard,
+   Clausura extracts modified symbols and runs `git grep -n -w -I` to surface
+   bounded 1-hop callers outside the shard (`IMPACT RADIUS`). Shards are
+   scheduled by risk tier (Tier-A hotspots/callers → Tier-B prod → Tier-C
+   tests/docs with capped iterations). Completed shards can be reused across
+   follow-up PR commits via the content-addressed SHA-256 shard cache
+   (`cache_dir` / `--shard-cache-dir` / `CLAUSURA_SHARD_CACHE_DIR`).
+6. **Retry & Aggregate** — an incomplete shard is bisected and retried up to
+   `max_splits` times. All findings are deduplicated, verified (if enabled),
+   merged with deterministic preflight findings, filtered by suppressions and
+   baseline, and evaluated against gating rules.
 
 ## Configuration
 
@@ -42,14 +59,29 @@ the sharded path:
 task:
   timeout_secs: 1800           # overall wall-clock deadline across all shards
   sharding:
-    base: origin/main          # required — enables the sharded path
+    mode: auto                 # always (default) | auto | off
+    base: origin/main          # required unless mode: off
+    auto_threshold_bytes: 40960  # mode: auto single-task cutoff (default 40 KiB)
+    auto_threshold_files: 6    # mode: auto file-count cutoff (default 6)
     paths: ["packages/server/src"]   # optional path filters
+    exclude_paths: ["**/*.fixture.json"]  # extra noise exclusions
+    ignore_lockfiles: true     # skip Cargo.lock, package-lock.json, etc.
     max_diff_bytes: 131072     # per-shard diff budget (default 128 KiB)
     max_files_per_shard: 8     # file-count cap per shard
     max_splits: 3              # bisect depth on incomplete retries
     context_lines: 20          # --unified context per hunk
     concurrency: 1             # max concurrent shards (default 1; env CLAUSURA_SHARD_CONCURRENCY)
     on_shard_incomplete: bisect   # bisect | fail | pass
+    pr_context: true           # inject fenced <untrusted_pr_context> PR brief
+    blast_radius:              # 1-hop unchanged caller discovery via git grep
+      enabled: true
+      max_symbols_per_shard: 12
+      max_callers_per_symbol: 5
+    contract_summary:          # Pass-1 cross-shard factual contract deltas
+      enabled: true            # runs automatically when shards >= 2 (fail-open)
+      # model: gpt-5-mini      # optional lighter model for Pass-1
+      timeout_secs: 60
+    cache_dir: .clausura-cache/shards  # or --shard-cache-dir / CLAUSURA_SHARD_CACHE_DIR
     per_shard:                 # budget overrides for each shard run
       token_budget: 300000
       max_total_tokens: 300000
@@ -157,9 +189,8 @@ Typical CI policy:
 
 ## Limitations
 
-- The pre-scan is regex-based by design. Run MCP preflight checks
-  (Semgrep, CodeQL, LSP) in a separate non-sharded task for semantic scanning.
-- Configured `preflight` checks are not run inside sharded tasks and return an
-  error rather than being silently skipped.
+- The pre-scan and 1-hop blast-radius discovery are regex/`git grep`-based by
+  design. Pair with MCP `preflight` checks (Semgrep, CodeQL, LSP) when deep
+  cross-module type or taint analysis is needed.
 - Each shard attempt starts with a fresh findings ledger; previous ledgers
   are retained for audit.
