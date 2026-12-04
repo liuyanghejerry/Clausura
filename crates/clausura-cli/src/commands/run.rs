@@ -70,6 +70,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub write_baseline: Option<PathBuf>,
 
+    /// Content-addressed shard cache directory (reuses unchanged shard results across commits)
+    #[arg(long)]
+    pub shard_cache_dir: Option<PathBuf>,
+
     /// Resume from last checkpoint
     #[arg(long)]
     pub resume: bool,
@@ -144,6 +148,12 @@ pub async fn execute(args: RunArgs) -> i32 {
     config.markdown = args.markdown;
     config.baseline = args.baseline;
     config.write_baseline = args.write_baseline;
+    if let Some(dir) = args.shard_cache_dir {
+        config.shard_cache_dir = Some(dir.clone());
+        if let Some(sh) = &mut config.task.sharding {
+            sh.cache_dir = Some(dir);
+        }
+    }
 
     if args.validate_config {
         step(2, total_steps, "Validating configuration...");

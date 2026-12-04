@@ -193,3 +193,26 @@ scenarios:
         config_overrides:
           task:
             token_budget: 60000
+
+  - name: blast-radius-audit
+    description: >
+      A multi-file service where `src/auth.rs` removes a `tenant_id` parameter
+      and tenant-isolation check from `check_tenant_access`, breaking the
+      unchanged caller in `src/api/export.rs`. Exercises Sharded Review v2's
+      1-hop blast-radius caller discovery and deleted-line guard scanning.
+    workspace: scenarios/blast-radius-audit/workspace
+    config: .clausura.yaml
+    ground_truth:
+      - rule_id: breaking-caller
+        min_findings: 1
+      - rule_id: removed-tenant-guard
+        min_findings: 1
+    runs: 1
+    variants:
+      - name: default
+      - name: no-blast-radius
+        config_overrides:
+          task:
+            sharding:
+              blast_radius:
+                enabled: false

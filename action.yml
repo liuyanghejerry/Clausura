@@ -44,6 +44,9 @@ inputs:
   baseline:
     description: 'Optional baseline JSON file to filter accepted legacy findings'
     required: false
+  shard_cache_dir:
+    description: 'Optional content-addressed shard cache directory (pair with actions/cache to skip unchanged shards on follow-up PR commits)'
+    required: false
   post_pr_comment:
     description: 'Post or update a Markdown review summary comment on the pull request'
     required: false
@@ -145,6 +148,7 @@ runs:
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_BASE: ${{ inputs.base }}
         INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_SHARD_CACHE_DIR: ${{ inputs.shard_cache_dir }}
         INPUT_API_KEY: ${{ inputs.api_key }}
         INPUT_MODEL: ${{ inputs.model }}
         INPUT_VENDOR: ${{ inputs.vendor }}

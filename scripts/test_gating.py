@@ -179,11 +179,19 @@ class GatingTests(unittest.TestCase):
         self.assertFalse(self.requests)
 
     def test_sharding_cannot_skip_required_preflight(self):
-        self.mcp("empty")
-        self.task["sharding"] = {"base": "HEAD~1"}
-        result = self.run_cli(expected=2)
-        self.assertIn("Preflight checks are not supported", result.stderr)
+        self.setup_sharded_repo()
+        self.mcp("tool-error")
+        self.run_cli(expected=2)
         self.assertFalse(self.requests)
+        self.assertEqual(self.summary()["status"], "error")
+
+    def test_sharding_runs_preflight_and_gates_findings(self):
+        self.setup_sharded_repo()
+        self.mcp("finding")
+        self.respond()
+        self.run_cli(expected=1)
+        self.assertEqual(self.summary()["status"], "complete")
+        self.assertEqual(self.summary()["findings_count"], 1)
 
     def setup_sharded_repo(self):
         def git(*args):

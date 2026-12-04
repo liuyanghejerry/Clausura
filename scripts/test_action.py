@@ -76,6 +76,17 @@ class ActionTests(unittest.TestCase):
         self.assertNotIn("--base", call["args"])
         self.assertEqual(call["args"][-2:], ["--baseline", ".clausura-baseline.json"])
 
+    def test_shard_cache_dir_forwarded(self):
+        call = self.run_review(
+            0,
+            {
+                "INPUT_SHARD_CACHE_DIR": ".clausura-cache/shards",
+            },
+        )
+        self.assertIn("--shard-cache-dir", call["args"])
+        idx = call["args"].index("--shard-cache-dir")
+        self.assertEqual(call["args"][idx + 1], ".clausura-cache/shards")
+
 
 if __name__ == "__main__":
     unittest.main()

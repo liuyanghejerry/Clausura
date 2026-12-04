@@ -8,8 +8,9 @@
 /// The API key is NEVER read from the YAML file — it must come from
 /// a CLI flag or the `CLAUSURA_API_KEY` environment variable.
 use crate::types::{
-    AmbiguityPolicy, ConfigError, GateAction, GateRule, OnIncompletePolicy, Severity, ShardBudget,
-    ShardIncompletePolicy, ShardingConfig, TaskContract, VendorConfig, VendorType,
+    AmbiguityPolicy, BlastRadiusConfig, ConfigError, ContractSummaryConfig, GateAction, GateRule,
+    OnIncompletePolicy, Severity, ShardBudget, ShardIncompletePolicy, ShardingConfig, ShardingMode,
+    TaskContract, VendorConfig, VendorType,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,9 @@ pub struct Config {
     pub write_baseline: Option<PathBuf>,
     /// Explicit committed review range (merge-base SHA, head SHA), set by `--base`.
     pub review_range: Option<(String, String)>,
+    /// Optional content-addressed shard cache directory (`--shard-cache-dir` or
+    /// `CLAUSURA_SHARD_CACHE_DIR`), also usable when auto-sharding activates.
+    pub shard_cache_dir: Option<PathBuf>,
     /// Whether to resume from a previous checkpoint.
     pub resume: bool,
     /// Log output format.
@@ -169,10 +173,57 @@ struct YamlShardBudget {
 }
 
 #[derive(Debug, Deserialize)]
+struct YamlBlastRadiusConfig {
+    #[serde(default = "yaml_default_true")]
+    enabled: bool,
+    #[serde(default = "yaml_default_max_symbols_per_shard")]
+    max_symbols_per_shard: usize,
+    #[serde(default = "yaml_default_max_callers_per_symbol")]
+    max_callers_per_symbol: usize,
+}
+
+impl Default for YamlBlastRadiusConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_symbols_per_shard: yaml_default_max_symbols_per_shard(),
+            max_callers_per_symbol: yaml_default_max_callers_per_symbol(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct YamlContractSummaryConfig {
+    #[serde(default = "yaml_default_true")]
+    enabled: bool,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default = "yaml_default_contract_summary_timeout_secs")]
+    timeout_secs: u64,
+}
+
+impl Default for YamlContractSummaryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: None,
+            timeout_secs: yaml_default_contract_summary_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct YamlShardingConfig {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
     base: String,
     #[serde(default)]
     paths: Vec<String>,
+    #[serde(default = "yaml_default_auto_threshold_bytes")]
+    auto_threshold_bytes: usize,
+    #[serde(default = "yaml_default_auto_threshold_files")]
+    auto_threshold_files: usize,
     #[serde(default = "yaml_default_max_diff_bytes")]
     max_diff_bytes: usize,
     #[serde(default = "yaml_default_max_files_per_shard")]
@@ -189,6 +240,42 @@ struct YamlShardingConfig {
     risk_patterns: std::collections::BTreeMap<String, String>,
     #[serde(default = "yaml_default_shard_concurrency")]
     concurrency: usize,
+    #[serde(default = "yaml_default_true")]
+    ignore_lockfiles: bool,
+    #[serde(default)]
+    exclude_paths: Vec<String>,
+    #[serde(default = "yaml_default_true")]
+    pr_context: bool,
+    #[serde(default)]
+    blast_radius: YamlBlastRadiusConfig,
+    #[serde(default)]
+    contract_summary: YamlContractSummaryConfig,
+    #[serde(default)]
+    cache_dir: Option<PathBuf>,
+}
+
+fn yaml_default_true() -> bool {
+    true
+}
+
+fn yaml_default_auto_threshold_bytes() -> usize {
+    40 * 1024
+}
+
+fn yaml_default_auto_threshold_files() -> usize {
+    6
+}
+
+fn yaml_default_max_symbols_per_shard() -> usize {
+    12
+}
+
+fn yaml_default_max_callers_per_symbol() -> usize {
+    5
+}
+
+fn yaml_default_contract_summary_timeout_secs() -> u64 {
+    60
 }
 
 fn yaml_default_shard_concurrency() -> usize {
@@ -313,6 +400,17 @@ fn parse_on_incomplete(s: &str) -> OnIncompletePolicy {
     }
 }
 
+fn parse_shard_mode(s: &str) -> Result<ShardingMode, ConfigError> {
+    match s.trim().to_lowercase().as_str() {
+        "always" | "" => Ok(ShardingMode::Always),
+        "auto" => Ok(ShardingMode::Auto),
+        "off" => Ok(ShardingMode::Off),
+        other => Err(ConfigError::ValidationError(format!(
+            "sharding.mode must be one of always|auto|off, got '{other}'"
+        ))),
+    }
+}
+
 fn parse_shard_policy(s: &str) -> Result<ShardIncompletePolicy, ConfigError> {
     match s.to_lowercase().as_str() {
         "bisect" | "" => Ok(ShardIncompletePolicy::Bisect),
@@ -398,7 +496,8 @@ fn validate_yaml(yaml: &YamlConfig) -> Result<(), ConfigError> {
         }
     }
     if let Some(sh) = &yaml.task.sharding {
-        if sh.base.trim().is_empty() {
+        let mode = parse_shard_mode(&sh.mode)?;
+        if mode != ShardingMode::Off && sh.base.trim().is_empty() {
             return Err(ConfigError::ValidationError(
                 "sharding.base must be a non-empty git ref".into(),
             ));
@@ -743,6 +842,7 @@ impl Config {
                     })
                     .collect(),
                 sharding: yaml_task.sharding.map(|s| {
+                    let mode = parse_shard_mode(&s.mode).unwrap_or(ShardingMode::Always);
                     let policy = parse_shard_policy(&s.on_shard_incomplete)
                         .unwrap_or(ShardIncompletePolicy::Bisect);
                     let concurrency = std::env::var("CLAUSURA_SHARD_CONCURRENCY")
@@ -750,9 +850,15 @@ impl Config {
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|&c| c > 0)
                         .unwrap_or(s.concurrency);
+                    let cache_dir = nonempty_env("CLAUSURA_SHARD_CACHE_DIR")
+                        .map(PathBuf::from)
+                        .or(s.cache_dir);
                     ShardingConfig {
+                        mode,
                         base: s.base,
                         paths: s.paths,
+                        auto_threshold_bytes: s.auto_threshold_bytes,
+                        auto_threshold_files: s.auto_threshold_files,
                         max_diff_bytes: s.max_diff_bytes,
                         max_files_per_shard: s.max_files_per_shard,
                         max_splits: s.max_splits,
@@ -766,6 +872,20 @@ impl Config {
                         on_shard_incomplete: policy,
                         risk_patterns: s.risk_patterns,
                         concurrency,
+                        ignore_lockfiles: s.ignore_lockfiles,
+                        exclude_paths: s.exclude_paths,
+                        pr_context: s.pr_context,
+                        blast_radius: BlastRadiusConfig {
+                            enabled: s.blast_radius.enabled,
+                            max_symbols_per_shard: s.blast_radius.max_symbols_per_shard,
+                            max_callers_per_symbol: s.blast_radius.max_callers_per_symbol,
+                        },
+                        contract_summary: ContractSummaryConfig {
+                            enabled: s.contract_summary.enabled,
+                            model: s.contract_summary.model.filter(|m| !m.trim().is_empty()),
+                            timeout_secs: s.contract_summary.timeout_secs.max(5),
+                        },
+                        cache_dir,
                     }
                 }),
                 verify,
@@ -778,6 +898,7 @@ impl Config {
             baseline: None,
             write_baseline: None,
             review_range: None,
+            shard_cache_dir: nonempty_env("CLAUSURA_SHARD_CACHE_DIR").map(PathBuf::from),
             resume,
             log_format,
         })

@@ -1,0 +1,40 @@
+version: 1
+task:
+  id: blast-radius-audit
+  name: Blast-Radius & Removed-Guard Security Audit
+  description: >
+    Audit auth and API changes for broken unchanged callers, removed tenant/auth
+    guards, and signature mismatches.
+  vendor: openai
+  model: gpt-5-mini
+  token_budget: 100000
+  max_iterations: 10
+  timeout_secs: 300
+  prompt_template: |
+    Review the codebase for:
+    1. Broken callers or signature/contract mismatches when a shared auth/tenant
+       helper changes (`breaking-caller`).
+    2. Removed authentication or tenant-isolation checks (`removed-tenant-guard`).
+    Cite exact file paths, line numbers, and affected callers in `evidence`.
+  sharding:
+    mode: auto
+    base: HEAD~1
+    max_diff_bytes: 32768
+    max_files_per_shard: 4
+    blast_radius:
+      enabled: true
+      max_symbols_per_shard: 12
+      max_callers_per_symbol: 5
+    contract_summary:
+      enabled: true
+  gating_rules:
+    - rule_id: breaking-caller
+      description: Signature or contract change breaks unchanged callers
+      min_severity: error
+      max_findings: 0
+      action: fail
+    - rule_id: removed-tenant-guard
+      description: Removed tenant isolation or authorization guard
+      min_severity: error
+      max_findings: 0
+      action: fail

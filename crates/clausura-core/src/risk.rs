@@ -76,6 +76,24 @@ const DEFAULT_PATTERNS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Built-in deleted-line guard patterns: (tag, regex). Fires when a hunk
+/// removes a security/tenant/validation guard without re-introducing a
+/// matching guard in the same hunk's added lines.
+const DELETED_GUARD_PATTERNS: &[(&str, &str)] = &[
+    (
+        "removed-auth",
+        r"(?i)(requireAuth|checkAuth|verifyToken|isAuthenticated|canActivate|@UseGuards|authenticate|verify_session|authorize|check_permission|require_admin|has_role)",
+    ),
+    (
+        "removed-validation",
+        r"(?i)(validate|sanitize|escape_html|csrf|verify_signature|check_bounds|schema\.parse|zod\.|validator\.)",
+    ),
+    (
+        "removed-tenant-scope",
+        r"(?i)(tenant_id|org_id|organization_id|account_id|workspace_id|owner_id)\s*(=|==|===|!=|!==|\.eq\()",
+    ),
+];
+
 fn compiled_defaults() -> &'static Vec<(&'static str, Regex)> {
     static COMPILED: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     COMPILED.get_or_init(|| {
@@ -86,7 +104,18 @@ fn compiled_defaults() -> &'static Vec<(&'static str, Regex)> {
     })
 }
 
-/// Scan one file's unified diff for risk hits on added lines only.
+fn compiled_deleted_guards() -> &'static Vec<(&'static str, Regex)> {
+    static COMPILED: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    COMPILED.get_or_init(|| {
+        DELETED_GUARD_PATTERNS
+            .iter()
+            .filter_map(|(tag, pat)| Regex::new(pat).ok().map(|re| (*tag, re)))
+            .collect()
+    })
+}
+
+/// Scan one file's unified diff for risk hits on added lines and removed
+/// security/validation/tenant guards on deleted lines.
 ///
 /// `extra_patterns` are user-supplied `(tag, regex)` pairs (from
 /// `sharding.risk_patterns`) compiled per call and matched in addition to
@@ -102,10 +131,37 @@ pub fn scan_diff(file: &str, diff: &str, extra_patterns: &[(String, String)]) ->
     let mut new_line: u32 = 0;
     let mut in_hunk = false;
 
+    // Per-hunk tracking for deleted guard lines so a refactored guard that is
+    // immediately re-added in the same hunk does not trigger `removed-*`.
+    let mut hunk_deleted_guards: Vec<(&'static str, u32, String)> = Vec::new();
+    let mut hunk_added_lines: Vec<String> = Vec::new();
+
+    let flush_hunk = |hits: &mut Vec<RiskHit>,
+                      deleted: &mut Vec<(&'static str, u32, String)>,
+                      added: &mut Vec<String>| {
+        let guards = compiled_deleted_guards();
+        for (tag, line, snippet) in deleted.drain(..) {
+            let re_added = guards
+                .iter()
+                .find(|(t, _)| *t == tag)
+                .is_some_and(|(_, re)| added.iter().any(|a| re.is_match(a)));
+            if !re_added {
+                hits.push(RiskHit {
+                    tag: tag.to_string(),
+                    file: file.to_string(),
+                    line,
+                    snippet: format!("- {snippet}"),
+                });
+            }
+        }
+        added.clear();
+    };
+
     for raw in diff.lines() {
         if raw.starts_with("@@") {
+            flush_hunk(&mut hits, &mut hunk_deleted_guards, &mut hunk_added_lines);
             new_line = parse_new_start(raw).unwrap_or(0);
-            in_hunk = new_line > 0;
+            in_hunk = true;
             continue;
         }
         if !in_hunk {
@@ -114,35 +170,48 @@ pub fn scan_diff(file: &str, diff: &str, extra_patterns: &[(String, String)]) ->
         if let Some(added) = raw.strip_prefix('+') {
             let trimmed = added.trim();
             if !trimmed.is_empty() {
-                for (tag, re) in compiled_defaults() {
-                    if re.is_match(trimmed) {
-                        hits.push(RiskHit {
-                            tag: (*tag).to_string(),
-                            file: file.to_string(),
-                            line: new_line,
-                            snippet: truncate_snippet(trimmed),
-                        });
+                hunk_added_lines.push(trimmed.to_string());
+                if new_line > 0 {
+                    for (tag, re) in compiled_defaults() {
+                        if re.is_match(trimmed) {
+                            hits.push(RiskHit {
+                                tag: (*tag).to_string(),
+                                file: file.to_string(),
+                                line: new_line,
+                                snippet: truncate_snippet(trimmed),
+                            });
+                        }
                     }
-                }
-                for (tag, re) in &extra {
-                    if re.is_match(trimmed) {
-                        hits.push(RiskHit {
-                            tag: tag.clone(),
-                            file: file.to_string(),
-                            line: new_line,
-                            snippet: truncate_snippet(trimmed),
-                        });
+                    for (tag, re) in &extra {
+                        if re.is_match(trimmed) {
+                            hits.push(RiskHit {
+                                tag: tag.clone(),
+                                file: file.to_string(),
+                                line: new_line,
+                                snippet: truncate_snippet(trimmed),
+                            });
+                        }
                     }
                 }
             }
             new_line += 1;
+        } else if let Some(deleted) = raw.strip_prefix('-') {
+            let trimmed = deleted.trim();
+            if !trimmed.is_empty() {
+                let anchor_line = new_line.max(1);
+                for (tag, re) in compiled_deleted_guards() {
+                    if re.is_match(trimmed) {
+                        hunk_deleted_guards.push((*tag, anchor_line, truncate_snippet(trimmed)));
+                    }
+                }
+            }
         } else if raw.starts_with(' ') || raw.is_empty() {
             new_line += 1;
         } else if raw.starts_with('\\') {
             // "\ No newline at end of file" — not a content line.
         }
-        // '-' lines belong to the old version and do not advance new_line.
     }
+    flush_hunk(&mut hits, &mut hunk_deleted_guards, &mut hunk_added_lines);
     hits
 }
 
@@ -327,5 +396,31 @@ mod tests {
         let hits = scan_diff("a.ts", &diff, &[]);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.chars().count() <= 160);
+    }
+
+    #[test]
+    fn test_scan_detects_removed_auth_validation_and_tenant_scope() {
+        let diff = "@@ -10,5 +10,2 @@\n\
+                    -    requireAuth(req);\n\
+                    -    validateInput(payload);\n\
+                    -    query.filter(tenant_id == user.tenant_id);\n\
+                    +    return fetch_all();\n";
+        let hits = scan_diff("src/api.rs", diff, &[]);
+        let tags: Vec<&str> = hits.iter().map(|h| h.tag.as_str()).collect();
+        assert!(tags.contains(&"removed-auth"), "got: {tags:?}");
+        assert!(tags.contains(&"removed-validation"), "got: {tags:?}");
+        assert!(tags.contains(&"removed-tenant-scope"), "got: {tags:?}");
+    }
+
+    #[test]
+    fn test_scan_suppresses_removed_guard_when_readded_in_same_hunk() {
+        let diff = "@@ -10,3 +10,3 @@\n\
+                    -    requireAuth(req);\n\
+                    +    verify_session(req);\n";
+        let hits = scan_diff("src/api.rs", diff, &[]);
+        assert!(
+            !hits.iter().any(|h| h.tag == "removed-auth"),
+            "refactored guard in same hunk should not fire removed-auth: {hits:?}"
+        );
     }
 }

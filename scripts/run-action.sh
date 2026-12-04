@@ -7,6 +7,7 @@ printf 'report-dir=%s\n' "$report_dir" >> "$GITHUB_OUTPUT"
 args=(run --config "$INPUT_CONFIG" --output "$report_dir/output.sarif" --summary "$report_dir/summary.json" --markdown "$report_dir/summary.md")
 if [[ -n "${INPUT_BASE:-}" ]]; then args+=(--base "$INPUT_BASE"); fi
 if [[ -n "${INPUT_BASELINE:-}" ]]; then args+=(--baseline "$INPUT_BASELINE"); fi
+if [[ -n "${INPUT_SHARD_CACHE_DIR:-}" ]]; then args+=(--shard-cache-dir "$INPUT_SHARD_CACHE_DIR"); fi
 # Omitted Action inputs must not mask the caller's YAML or environment values.
 if [[ -n "${INPUT_API_KEY:-}" ]]; then export CLAUSURA_API_KEY="$INPUT_API_KEY"; fi
 if [[ -n "${INPUT_MODEL:-}" ]]; then export CLAUSURA_MODEL="$INPUT_MODEL"; fi
