@@ -4,6 +4,7 @@ use crate::types::{
 };
 use async_trait::async_trait;
 use reqwest::Client;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -44,6 +45,81 @@ pub trait Provider: Send + Sync {
 
     /// Get the vendor name (e.g. "openai", "anthropic").
     fn vendor(&self) -> &str;
+}
+
+/// Keep acknowledged usage outside the lifetime of a cancellable review.
+#[derive(Clone, Default)]
+pub(crate) struct UsageCounter(Arc<Mutex<Usage>>);
+
+impl UsageCounter {
+    pub(crate) fn add(&self, usage: &Usage) {
+        let mut total = self.0.lock().unwrap();
+        total.input_tokens += usage.input_tokens;
+        total.output_tokens += usage.output_tokens;
+        total.total_tokens += usage.total_tokens;
+    }
+
+    pub(crate) fn snapshot(&self) -> Usage {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub(crate) fn track(&self, inner: Arc<dyn Provider>) -> Arc<dyn Provider> {
+        Arc::new(MeteredProvider {
+            inner,
+            counter: self.clone(),
+        })
+    }
+}
+
+struct MeteredProvider {
+    inner: Arc<dyn Provider>,
+    counter: UsageCounter,
+}
+
+impl MeteredProvider {
+    fn record(&self, response: ChatResponse) -> ChatResponse {
+        self.counter.add(&response.usage);
+        response
+    }
+}
+
+#[async_trait]
+impl Provider for MeteredProvider {
+    async fn chat(&self, messages: &[Message]) -> Result<ChatResponse, ProviderError> {
+        self.inner.chat(messages).await.map(|r| self.record(r))
+    }
+
+    async fn chat_with_tools(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+    ) -> Result<ChatResponse, ProviderError> {
+        self.inner
+            .chat_with_tools(messages, tools)
+            .await
+            .map(|r| self.record(r))
+    }
+
+    async fn chat_without_tool_calls(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+    ) -> Result<ChatResponse, ProviderError> {
+        self.inner
+            .chat_without_tool_calls(messages, tools)
+            .await
+            .map(|r| self.record(r))
+    }
+
+    fn count_tokens(&self, text: &str) -> u64 {
+        self.inner.count_tokens(text)
+    }
+    fn model(&self) -> &str {
+        self.inner.model()
+    }
+    fn vendor(&self) -> &str {
+        self.inner.vendor()
+    }
 }
 
 /// True when a provider error looks like a context-window overflow (the
@@ -131,7 +207,8 @@ fn log_retries_exhausted(max_retries: u32, err: &ProviderError) {
 /// Shared HTTP POST + exponential-backoff retry loop used by all LLM providers.
 ///
 /// Retries on HTTP 429, 5xx (honoring `Retry-After` on 429/503), and transient
-/// timeout/connect errors. Fails immediately on auth errors and 4xx bad requests.
+/// transport errors, including interrupted success bodies. Fails immediately
+/// on auth errors, 4xx bad requests and malformed non-truncated JSON.
 async fn send_json_with_retry(
     client: &Client,
     url: &str,
@@ -157,8 +234,22 @@ async fn send_json_with_retry(
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    let text = resp.text().await.map_err(ProviderError::NetworkError)?;
-                    return serde_json::from_str(&text).map_err(ProviderError::JsonError);
+                    let err = match resp.bytes().await {
+                        Ok(bytes) => match serde_json::from_slice(&bytes) {
+                            Ok(value) => return Ok(value),
+                            Err(e) if e.is_eof() => ProviderError::JsonError(e),
+                            Err(e) => return Err(ProviderError::JsonError(e)),
+                        },
+                        Err(e) if e.is_timeout() => {
+                            ProviderError::Timeout("Response body timed out".into())
+                        }
+                        Err(e) => ProviderError::NetworkError(e),
+                    };
+                    if attempt < max_retries {
+                        log_retry(attempt, max_retries, &err.to_string());
+                    }
+                    last_error = Some(err);
+                    continue;
                 } else if status.as_u16() == 429 {
                     retry_after = retry_after_secs(&resp);
                     log_retry(
@@ -1349,6 +1440,63 @@ pub mod tests {
             .unwrap();
 
         assert_eq!(response.message.content, "OK after server error");
+    }
+
+    #[tokio::test]
+    async fn retry_interrupted_success_body_and_truncated_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // First the socket closes mid-body. The second body is delivered
+            // in full over HTTP but ends in the middle of a JSON document.
+            for (length, body) in [(100, b"{".as_slice()), (1, b"{"), (2, b"{}")] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n{}") {
+                    let mut buf = [0; 1024];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let result =
+            send_json_with_retry(&Client::new(), &url, &[], &serde_json::json!({}), 2, false)
+                .await
+                .unwrap();
+        assert_eq!(result, serde_json::json!({}));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_only_truncated_json_within_configured_limit() {
+        for (body, expected_requests) in [("{", 3), ("{!}", 1)] {
+            let server = MockServer::start().await;
+            Mock::given(matchers::method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .expect(expected_requests)
+                .mount(&server)
+                .await;
+            let err = send_json_with_retry(
+                &Client::new(),
+                &server.uri(),
+                &[],
+                &serde_json::json!({}),
+                2,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ProviderError::JsonError(_)));
+            server.verify().await;
+        }
     }
 
     #[tokio::test]

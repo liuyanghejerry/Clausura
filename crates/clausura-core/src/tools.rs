@@ -1537,9 +1537,31 @@ pub fn default_tools(
     shell_env_passthrough: &[String],
     spill: Option<Arc<SpillStore>>,
 ) -> ToolRegistry {
+    default_tools_for_range(
+        workspace_root,
+        allowlist,
+        shell_timeout_secs,
+        shell_env_passthrough,
+        spill,
+        None,
+    )
+}
+
+pub(crate) fn default_tools_for_range(
+    workspace_root: PathBuf,
+    allowlist: &[String],
+    shell_timeout_secs: u64,
+    shell_env_passthrough: &[String],
+    spill: Option<Arc<SpillStore>>,
+    review_range: Option<&(String, String)>,
+) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(ReadFileTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
-    registry.register(GitDiffTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
+    let mut git_diff = GitDiffTool::new(workspace_root.clone()).with_spill_maybe(spill.clone());
+    if let Some(range) = review_range {
+        git_diff = git_diff.with_review_range(range.clone());
+    }
+    registry.register(git_diff);
     registry.register(
         ShellExecTool::new(
             workspace_root.clone(),

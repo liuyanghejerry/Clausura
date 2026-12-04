@@ -101,6 +101,14 @@ A starting point for shard sizing:
 - 8–15 iterations
 - 2–5 minutes timeout
 
+For large PRs with DeepSeek Flash, try `task.max_output_tokens: 49152`
+and `sharding.per_shard.timeout_secs: 600`. In a large Rust PR review, five
+of six retried shards needed more than 16,384 tokens for their final response.
+The longest used 41,746. If a response ends with `length`, compare its output
+usage with the configured limit and check the remaining model context.
+`token_budget` controls conversation compaction and `max_total_tokens` caps
+cumulative usage across a shard's turns.
+
 Use `clausura run --dry-run` to see the planned shard count for your PR
 before spending tokens. `--dry-run` also warns when a *non-sharded* task
 configures `token_budget >= 1M` or `max_iterations >= 40` — the shape that
@@ -171,11 +179,17 @@ Typical CI policy:
 - `bisect` (default) — split the failing shard and retry the halves, up to
   `max_splits`; shards that still fail are recorded as incomplete.
 - `fail` — the first incomplete shard fails the whole run immediately with
-  exit 2 (strict compliance mode).
+  exit 2. The summary marks interrupted workers as `cancelled` and queued
+  shards as `skipped`, with reason `peer_incomplete`.
 - `pass` — keep the shard's partial findings and continue; the run is still
   marked incomplete (exit 2 when no gate fails).
 
 ## Resuming sharded runs and MCP tools
+
+The summary counts usage from every acknowledged review response, including
+turns before a failure, cancellation or split. The overall total also includes
+contract extraction and the saved usage of completed shards reused on resume.
+A request interrupted before the provider returns usage has no reported count.
 
 - **Shard checkpoints (`--resume`)** — Each completed shard appends its record,
   findings, and token usage to

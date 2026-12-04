@@ -2,17 +2,17 @@ use crate::agent::{run_agent_loop, AgentConfig};
 use crate::checkpoint::CheckpointStore;
 use crate::config::Config;
 use crate::eventlog::{EventLog, RunEvent};
-use crate::provider::{create_provider_with_options, ProviderOptions};
+use crate::provider::{create_provider_with_options, ProviderOptions, UsageCounter};
 use crate::rules::RuleEngine;
 use crate::sarif::SarifFormatter;
 use crate::snapshot::SnapshotManager;
-use crate::tools::default_tools;
+use crate::tools::default_tools_for_range;
 use crate::types::{
     ExecutionReport, Finding, GateRule, IncompleteReason, Message, OnIncompletePolicy,
     PreflightCheck, ProviderError, Role, RunStatus, Severity, ShardIncompletePolicy,
     ShardingConfig, ShardingMode, Usage,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,6 +21,22 @@ use std::time::Instant;
 pub struct ExecutionOptions {
     /// Keep context archives, spill files and event logs after a successful run.
     pub preserve_archives: bool,
+}
+
+/// The task deadline may interrupt any await in the executor. Keep the
+/// scheduler and acknowledged usage alive until its final reports are written.
+#[derive(Default)]
+struct RunProgress {
+    usage: UsageCounter,
+    shards: Option<ShardProgress>,
+}
+
+#[derive(Default)]
+struct ShardProgress {
+    queue: VecDeque<ShardJob>,
+    in_flight: tokio::task::JoinSet<Result<crate::agent::AgentResult, ProviderError>>,
+    active: HashMap<tokio::task::Id, (ShardJob, Option<String>, String)>,
+    records: Vec<ShardRecord>,
 }
 
 /// Execute a full task lifecycle.
@@ -36,9 +52,10 @@ pub async fn execute_task_with_options(
     options: ExecutionOptions,
 ) -> ExecutionReport {
     let start = Instant::now();
-    let report = match tokio::time::timeout(
+    let mut progress = RunProgress::default();
+    let mut report = match tokio::time::timeout(
         std::time::Duration::from_secs(config.task.timeout_secs),
-        execute_task_inner(config, options),
+        execute_task_inner(config, options, &mut progress),
     )
     .await
     {
@@ -51,7 +68,11 @@ pub async fn execute_task_with_options(
         ),
     };
     if report.status == RunStatus::Error {
-        write_error_outputs(config, &report);
+        if let Some(shards) = &mut progress.shards {
+            shards.in_flight.shutdown().await;
+        }
+        report.token_usage = progress.usage.snapshot();
+        write_error_outputs(config, &report, progress.shards);
     }
     if let Some(md_path) = &config.markdown {
         if let Err(e) =
@@ -66,7 +87,7 @@ pub async fn execute_task_with_options(
     report
 }
 
-fn write_error_outputs(config: &Config, report: &ExecutionReport) {
+fn write_error_outputs(config: &Config, report: &ExecutionReport, shards: Option<ShardProgress>) {
     // Replace preceding successful reports even when an inner deadline wins
     // the race with the overall timeout, or setup fails before the agent runs.
     let reason = report.incomplete_reason;
@@ -78,7 +99,28 @@ fn write_error_outputs(config: &Config, report: &ExecutionReport) {
     ) {
         eprintln!("Warning: Failed to write SARIF: {e}");
     }
-    if let Some(path) = &config.summary {
+    if let Some(mut shards) = shards {
+        let why = reason.map_or("execution_error", |r| r.as_str());
+        for (job, _, _) in shards.active.into_values() {
+            shards.records.push(job.record("cancelled", Some(why), 0));
+        }
+        shards
+            .records
+            .extend(shards.queue.into_iter().map(|job| job.skipped(why)));
+        shards.records.sort_by_key(|r| r.shard);
+        write_sharded_summary(
+            &sharded_summary_path(config),
+            &report.task_id,
+            report.status,
+            reason.map(|r| r.as_str()),
+            &report.findings,
+            report.exit_code,
+            &report.token_usage,
+            report.duration_ms,
+            &shards.records,
+            report.verification.as_ref(),
+        );
+    } else if let Some(path) = &config.summary {
         write_run_summary(
             path,
             &report.task_id,
@@ -114,65 +156,69 @@ fn execution_error(
     }
 }
 
-async fn execute_task_inner(config: &Config, options: ExecutionOptions) -> ExecutionReport {
+async fn execute_task_inner(
+    config: &Config,
+    options: ExecutionOptions,
+    progress: &mut RunProgress,
+) -> ExecutionReport {
+    let review_range = config.review_range.as_ref();
     if let Some(sharding) = &config.task.sharding {
-        match sharding.mode {
-            ShardingMode::Off => return execute_single_task(config, options).await,
-            ShardingMode::Always => {
-                return execute_sharded_task_with_plan(config, sharding, options, None).await;
-            }
-            ShardingMode::Auto => {
-                match collect_shard_plan_full(
-                    &config.workspace,
-                    sharding,
-                    &config.task.gating_rules,
-                )
-                .await
-                {
-                    Ok(plan) => {
-                        let net_bytes: usize = plan.kept_diffs.iter().map(|f| f.diff_bytes).sum();
-                        if net_bytes <= sharding.auto_threshold_bytes
-                            && plan.kept_diffs.len() <= sharding.auto_threshold_files
-                        {
-                            tracing::info!(
-                                files = plan.kept_diffs.len(),
-                                net_bytes,
-                                "sharding.mode=auto: PR below threshold, using fast single-task review"
-                            );
-                            return execute_single_task(config, options).await;
-                        }
-                        tracing::info!(
-                            files = plan.kept_diffs.len(),
-                            net_bytes,
-                            shards = plan.shards.len(),
-                            "sharding.mode=auto: PR above threshold, using sharded review"
-                        );
-                        return execute_sharded_task_with_plan(
-                            config,
-                            sharding,
-                            options,
-                            Some(plan),
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        return execution_error(
-                            config,
-                            Instant::now(),
-                            format!("Sharding setup error: {e}"),
-                            None,
-                        );
-                    }
-                }
-            }
+        if sharding.mode == ShardingMode::Off {
+            return execute_single_task(config, options, review_range, &progress.usage).await;
         }
+        progress.shards = Some(ShardProgress::default());
+        let plan = match collect_shard_plan_full(
+            &config.workspace,
+            sharding,
+            &config.task.gating_rules,
+            review_range,
+        )
+        .await
+        {
+            Ok(plan) => plan,
+            Err(e) => {
+                return execution_error(
+                    config,
+                    Instant::now(),
+                    format!("Sharding setup error: {e}"),
+                    None,
+                )
+            }
+        };
+        if sharding.mode == ShardingMode::Auto {
+            let net_bytes: usize = plan.kept_diffs.iter().map(|f| f.diff_bytes).sum();
+            if net_bytes <= sharding.auto_threshold_bytes
+                && plan.kept_diffs.len() <= sharding.auto_threshold_files
+            {
+                tracing::info!(
+                    files = plan.kept_diffs.len(),
+                    net_bytes,
+                    "sharding.mode=auto: PR below threshold, using fast single-task review"
+                );
+                progress.shards = None;
+                return execute_single_task(
+                    config,
+                    options,
+                    Some(&plan.review_range),
+                    &progress.usage,
+                )
+                .await;
+            }
+            tracing::info!(
+                files = plan.kept_diffs.len(),
+                net_bytes,
+                shards = plan.shards.len(),
+                "sharding.mode=auto: PR above threshold, using sharded review"
+            );
+        }
+        return execute_sharded_task_with_plan(config, sharding, options, plan, progress).await;
     }
 
     // Implicit auto-sharding fallback when `--base` is passed without an
     // explicit `sharding:` block in `.clausura.yaml`: automatically promote
     // very large PRs (>128 KiB net diff or >12 reviewable files) to sharded
     // review so they never hit context-window truncation.
-    if let Some((merge_base, _head)) = &config.review_range {
+    if let Some((merge_base, _head)) = review_range {
         let implicit = ShardingConfig {
             mode: ShardingMode::Auto,
             base: merge_base.clone(),
@@ -181,8 +227,13 @@ async fn execute_task_inner(config: &Config, options: ExecutionOptions) -> Execu
             cache_dir: config.shard_cache_dir.clone(),
             ..Default::default()
         };
-        if let Ok(plan) =
-            collect_shard_plan_full(&config.workspace, &implicit, &config.task.gating_rules).await
+        if let Ok(plan) = collect_shard_plan_full(
+            &config.workspace,
+            &implicit,
+            &config.task.gating_rules,
+            review_range,
+        )
+        .await
         {
             let net_bytes: usize = plan.kept_diffs.iter().map(|f| f.diff_bytes).sum();
             if net_bytes > implicit.auto_threshold_bytes
@@ -194,13 +245,13 @@ async fn execute_task_inner(config: &Config, options: ExecutionOptions) -> Execu
                     net_bytes / 1024,
                     plan.shards.len()
                 );
-                return execute_sharded_task_with_plan(config, &implicit, options, Some(plan))
+                return execute_sharded_task_with_plan(config, &implicit, options, plan, progress)
                     .await;
             }
         }
     }
 
-    execute_single_task(config, options).await
+    execute_single_task(config, options, review_range, &progress.usage).await
 }
 
 /// Guidance prepended to the user prompt for every shard review. Keeps the
@@ -428,7 +479,7 @@ pub async fn resolve_review_range(
 
 /// Full deterministic planning output for a sharded PR audit.
 struct ShardPlan {
-    merge_base: String,
+    review_range: (String, String),
     all_diffs: Vec<crate::shard::FileDiff>,
     kept_diffs: Vec<crate::shard::FileDiff>,
     filter_summary: crate::shard::FilterSummary,
@@ -443,17 +494,12 @@ async fn collect_shard_plan_full(
     workspace: &Path,
     sharding: &ShardingConfig,
     gating_rules: &[GateRule],
+    review_range: Option<&(String, String)>,
 ) -> Result<ShardPlan, String> {
-    let merge_base = run_git_output(workspace, &["merge-base", &sharding.base, "HEAD"])
-        .await?
-        .trim()
-        .to_string();
-    if merge_base.is_empty() {
-        return Err(format!(
-            "git merge-base {} HEAD returned nothing — is the base ref valid?",
-            sharding.base
-        ));
-    }
+    let review_range = match review_range {
+        Some(range) => range.clone(),
+        None => resolve_review_range(workspace, &sharding.base).await?,
+    };
 
     let unified = format!("--unified={}", sharding.context_lines);
     let mut diff_args: Vec<String> = vec![
@@ -461,8 +507,8 @@ async fn collect_shard_plan_full(
         "-M".into(),
         "--no-ext-diff".into(),
         unified,
-        merge_base.clone(),
-        "HEAD".into(),
+        review_range.0.clone(),
+        review_range.1.clone(),
     ];
     if !sharding.paths.is_empty() {
         diff_args.push("--".into());
@@ -498,7 +544,7 @@ async fn collect_shard_plan_full(
         sharding.max_files_per_shard,
     );
     Ok(ShardPlan {
-        merge_base,
+        review_range,
         all_diffs,
         kept_diffs,
         filter_summary,
@@ -520,7 +566,7 @@ async fn collect_shard_plan(
     ),
     String,
 > {
-    let plan = collect_shard_plan_full(workspace, sharding, &[]).await?;
+    let plan = collect_shard_plan_full(workspace, sharding, &[], None).await?;
     Ok((plan.kept_diffs, plan.risk_hits, plan.shards))
 }
 
@@ -599,6 +645,37 @@ enum ShardTier {
     TierC = 2,
 }
 
+/// Metadata stays with the scheduler so interrupted workers are still reportable.
+struct ShardJob {
+    shard: crate::shard::Shard,
+    tier: ShardTier,
+    impact_text: Option<String>,
+    shard_no: usize,
+    splits_used: u32,
+    rate_retries: u32,
+    usage: UsageCounter,
+}
+
+impl ShardJob {
+    fn skipped(&self, reason: &str) -> ShardRecord {
+        let mut record = self.record("skipped", Some(reason), 0);
+        record.attempts = self.rate_retries;
+        record
+    }
+
+    fn record(&self, status: &str, reason: Option<&str>, findings: usize) -> ShardRecord {
+        ShardRecord {
+            shard: self.shard_no,
+            files: self.shard.paths().into_iter().map(str::to_string).collect(),
+            status: status.into(),
+            reason: reason.map(str::to_string),
+            findings,
+            tokens: self.usage.snapshot().total_tokens,
+            attempts: self.splits_used + self.rate_retries + 1,
+        }
+    }
+}
+
 fn classify_shard_tier(
     shard: &crate::shard::Shard,
     risk_hits: &[crate::risk::RiskHit],
@@ -650,38 +727,23 @@ async fn execute_sharded_task_with_plan(
     config: &Config,
     sharding: &ShardingConfig,
     options: ExecutionOptions,
-    prebuilt_plan: Option<ShardPlan>,
+    plan: ShardPlan,
+    progress: &mut RunProgress,
 ) -> ExecutionReport {
     let start = Instant::now();
     let task_id = config.task.id.clone();
     let workspace = config.workspace.clone();
 
-    let plan = match prebuilt_plan {
-        Some(p) => p,
-        None => {
-            match collect_shard_plan_full(&workspace, sharding, &config.task.gating_rules).await {
-                Ok(p) => p,
-                Err(e) => {
-                    return ExecutionReport {
-                        task_id,
-                        exit_code: 2,
-                        findings: vec![],
-                        token_usage: Usage::default(),
-                        duration_ms: start.elapsed().as_millis() as u64,
-                        snapshot_id: None,
-                        errors: vec![format!("Sharding setup error: {}", e)],
-                        violations: vec![],
-                        status: RunStatus::Error,
-                        incomplete_reason: None,
-                        verification: None,
-                    };
-                }
-            }
-        }
-    };
+    let run_usage = &progress.usage;
+    let ShardProgress {
+        queue,
+        in_flight,
+        active,
+        records: shard_records,
+    } = progress.shards.get_or_insert_with(ShardProgress::default);
 
     let ShardPlan {
-        merge_base,
+        review_range,
         all_diffs,
         kept_diffs,
         filter_summary,
@@ -745,7 +807,7 @@ async fn execute_sharded_task_with_plan(
     let preflight_summary =
         (!preflight_findings.is_empty()).then(|| format_preflight_summary(&preflight_findings));
 
-    let mut total_usage = Usage::default();
+    let review_provider = run_usage.track(provider.clone());
 
     // ── Pass-1: Objective Contract-Delta Extraction (multi-shard only) ────
     let contract_deltas_block = if sharding.contract_summary.enabled && shards.len() >= 2 {
@@ -758,30 +820,27 @@ async fn execute_sharded_task_with_plan(
                     sharding.contract_summary.timeout_secs,
                     &provider_opts,
                 ) {
-                    Ok(p) => Arc::from(p),
+                    Ok(p) => run_usage.track(Arc::from(p)),
                     Err(e) => {
                         tracing::warn!(
                             model = override_model,
                             error = %e,
                             "failed to init contract_summary model; falling back to primary model"
                         );
-                        provider.clone()
+                        review_provider.clone()
                     }
                 }
             } else {
-                provider.clone()
+                review_provider.clone()
             };
 
-        let (deltas, pass1_usage) = crate::contract_delta::extract_contract_deltas(
+        let (deltas, _) = crate::contract_delta::extract_contract_deltas(
             pass1_provider,
             &shards,
             sharding.concurrency.max(1),
             sharding.contract_summary.timeout_secs,
         )
         .await;
-        total_usage.input_tokens += pass1_usage.input_tokens;
-        total_usage.output_tokens += pass1_usage.output_tokens;
-        total_usage.total_tokens += pass1_usage.total_tokens;
         crate::contract_delta::format_contract_deltas(&deltas)
     } else {
         None
@@ -792,7 +851,7 @@ async fn execute_sharded_task_with_plan(
     // immediately after the first shard.
     let mut global_parts: Vec<String> = Vec::new();
     if sharding.pr_context {
-        let pr_meta = crate::ci::collect_pr_metadata(&workspace, Some(&merge_base));
+        let pr_meta = crate::ci::collect_pr_metadata(&workspace, Some(&review_range.0));
         if let Some(pr_brief) = crate::ci::format_untrusted_pr_context(&pr_meta) {
             global_parts.push(pr_brief);
         }
@@ -808,14 +867,9 @@ async fn execute_sharded_task_with_plan(
     if let Some(pf) = preflight_summary {
         global_parts.push(pf);
     }
-    let global_shared_msg: Option<Arc<String>> = if global_parts.is_empty() {
-        None
-    } else {
-        Some(Arc::new(global_parts.join("\n")))
-    };
+    let global_shared_msg = (!global_parts.is_empty()).then(|| global_parts.join("\n"));
 
     let all_changed_paths: HashSet<String> = all_diffs.iter().map(|fd| fd.path.clone()).collect();
-    let risk_hits = Arc::new(risk_hits);
 
     // Pre-compute 1-hop blast radius and risk tier for each shard, then
     // prioritize Tier-A -> Tier-B -> Tier-C.
@@ -849,20 +903,21 @@ async fn execute_sharded_task_with_plan(
         std::collections::HashMap::new()
     };
 
-    let mut queue: VecDeque<(
-        crate::shard::Shard,
-        ShardTier,
-        Option<String>,
-        u32,
-        usize,
-        u32,
-    )> = VecDeque::new();
-    for (i, (tier, shard, impact_text)) in prepared_shards.into_iter().enumerate() {
-        queue.push_back((shard, tier, impact_text, 0, i + 1, 0));
-    }
+    *queue = prepared_shards
+        .into_iter()
+        .enumerate()
+        .map(|(index, (tier, shard, impact_text))| ShardJob {
+            shard,
+            tier,
+            impact_text,
+            shard_no: index + 1,
+            splits_used: 0,
+            rate_retries: 0,
+            usage: UsageCounter::default(),
+        })
+        .collect();
 
     let mut all_findings: Vec<Finding> = Vec::new();
-    let mut shard_records: Vec<ShardRecord> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut incomplete_shards = 0usize;
     let mut strict_incomplete = false;
@@ -872,37 +927,27 @@ async fn execute_sharded_task_with_plan(
         Arc::new(tokio::sync::Mutex::new(None));
     let mut dispatch_seq: usize = 0;
 
-    type ShardTaskOutput = (
-        crate::shard::Shard,
-        ShardTier,
-        Option<String>,
-        Option<String>,
-        u32,
-        usize,
-        u32,
-        String,
-        Result<crate::agent::AgentResult, ProviderError>,
-    );
-    let mut in_flight: tokio::task::JoinSet<ShardTaskOutput> = tokio::task::JoinSet::new();
-
     while !queue.is_empty() || !in_flight.is_empty() {
+        if !strict_incomplete
+            && incomplete_shards > 0
+            && sharding.on_shard_incomplete == ShardIncompletePolicy::Fail
+        {
+            strict_incomplete = true;
+            in_flight.abort_all();
+            shard_records.extend(queue.drain(..).map(|job| job.skipped("peer_incomplete")));
+        }
         while !strict_incomplete && in_flight.len() < max_concurrency {
-            let Some((shard, tier, impact_text, splits_used, shard_no, rate_retries)) =
-                queue.pop_front()
-            else {
-                break;
-            };
-
-            let key = shard_key(&shard);
+            let Some(job) = queue.pop_front() else { break };
+            let shard = &job.shard;
+            let shard_no = job.shard_no;
+            let key = shard_key(shard);
             if let Some(cp) = completed_checkpoints.get(&key) {
                 tracing::info!(
                     shard = shard_no,
                     files = ?cp.record.files,
                     "resuming sharded run: reusing completed shard from checkpoint"
                 );
-                total_usage.input_tokens += cp.usage.input_tokens;
-                total_usage.output_tokens += cp.usage.output_tokens;
-                total_usage.total_tokens += cp.usage.total_tokens;
+                run_usage.add(&cp.usage);
                 all_findings.extend(cp.findings.clone());
                 let mut rec = cp.record.clone();
                 rec.shard = shard_no;
@@ -915,9 +960,9 @@ async fn execute_sharded_task_with_plan(
                     &config.task.model,
                     &config.task.prompt_template,
                     &config.task.gating_rules,
-                    global_shared_msg.as_deref().map(String::as_str),
-                    &shard,
-                    impact_text.as_deref(),
+                    global_shared_msg.as_deref(),
+                    shard,
+                    job.impact_text.as_deref(),
                 )
             });
 
@@ -931,15 +976,9 @@ async fn execute_sharded_task_with_plan(
                     );
                     let count = cached_findings.len();
                     all_findings.extend(cached_findings);
-                    shard_records.push(ShardRecord {
-                        shard: shard_no,
-                        files: shard.paths().into_iter().map(str::to_string).collect(),
-                        status: "cached".to_string(),
-                        reason: None,
-                        findings: count,
-                        tokens: 0,
-                        attempts: 0,
-                    });
+                    let mut record = job.record("cached", None, count);
+                    record.attempts = 0;
+                    shard_records.push(record);
                     continue;
                 }
             }
@@ -958,7 +997,7 @@ async fn execute_sharded_task_with_plan(
             if let Some(mi) = sharding.per_shard.max_iterations {
                 contract.max_iterations = mi;
             }
-            if tier == ShardTier::TierC {
+            if job.tier == ShardTier::TierC {
                 contract.max_iterations = contract.max_iterations.min(6);
             }
             if let Some(ts) = sharding.per_shard.timeout_secs {
@@ -967,6 +1006,7 @@ async fn execute_sharded_task_with_plan(
             contract.prompt_template = shard_prompt(&config.task.prompt_template);
 
             if let Err(e) = crate::agent::archive_previous_ledger(&workspace, &shard_task_id) {
+                shard_records.push(job.record("failed", Some("ledger_error"), 0));
                 return execution_error(
                     config,
                     start,
@@ -975,14 +1015,25 @@ async fn execute_sharded_task_with_plan(
                 );
             }
 
-            let provider = provider.clone();
+            let mut shard_body = crate::shard::build_manifest(shard, &risk_hits);
+            if let Some(impact) = &job.impact_text {
+                shard_body.push('\n');
+                shard_body.push_str(impact);
+            }
+            shard_body.push_str("\n\n=== DIFFS ===\n");
+            shard_body.push_str(&format_shard_diffs_with_skeletons(shard));
+            let mut initial_messages = Vec::with_capacity(2);
+            if let Some(shared) = &global_shared_msg {
+                initial_messages.push(Message::new(Role::User, shared.clone()));
+            }
+            initial_messages.push(Message::new(Role::User, shard_body));
+
+            let provider = job.usage.track(review_provider.clone());
             let mcp_manager = mcp_manager.clone();
             let workspace = workspace.clone();
-            let risk_hits = risk_hits.clone();
-            let global_shared_msg = global_shared_msg.clone();
+            let worker_range = review_range.clone();
             let rate_limit_until = rate_limit_until.clone();
-
-            in_flight.spawn(async move {
+            let worker = in_flight.spawn(async move {
                 // Honor any shared rate-limit backoff window before starting.
                 let wait = {
                     let guard = rate_limit_until.lock().await;
@@ -992,35 +1043,19 @@ async fn execute_sharded_task_with_plan(
                     tokio::time::sleep(dur).await;
                 }
 
-                let manifest = crate::shard::build_manifest(&shard, &risk_hits);
-                let diffs = format_shard_diffs_with_skeletons(&shard);
-
-                let mut shard_body = manifest;
-                if let Some(ref impact) = impact_text {
-                    shard_body.push('\n');
-                    shard_body.push_str(impact);
-                }
-                shard_body.push_str("\n\n=== DIFFS ===\n");
-                shard_body.push_str(&diffs);
-
-                let mut initial_messages = Vec::with_capacity(2);
-                if let Some(ref shared) = global_shared_msg {
-                    initial_messages.push(Message::new(Role::User, (**shared).clone()));
-                }
-                initial_messages.push(Message::new(Role::User, shard_body));
-
-                let event_log = Arc::new(EventLog::new(&workspace, &shard_task_id));
+                let event_log = Arc::new(EventLog::new(&workspace, &contract.id));
                 let spill_store = Arc::new(
-                    crate::tools::SpillStore::new(workspace.clone(), &shard_task_id)
+                    crate::tools::SpillStore::new(workspace.clone(), &contract.id)
                         .with_token_budget(contract.token_budget)
                         .with_event_log(event_log.clone()),
                 );
-                let mut tools = default_tools(
+                let mut tools = default_tools_for_range(
                     workspace.clone(),
                     &contract.tool_allowlist,
                     contract.shell_timeout_secs,
                     &contract.shell_env_passthrough,
                     Some(spill_store.clone()),
+                    Some(&worker_range),
                 );
                 if !contract.skills.is_empty() {
                     tools.register(crate::tools::SkillTool::new(contract.skills.clone()));
@@ -1035,7 +1070,7 @@ async fn execute_sharded_task_with_plan(
                     .collect();
                 tools.register_report_finding(
                     workspace.clone(),
-                    shard_task_id.clone(),
+                    contract.id.clone(),
                     configured_rule_ids,
                     contract.findings_ledger,
                 );
@@ -1050,45 +1085,36 @@ async fn execute_sharded_task_with_plan(
                     event_log: Some(&event_log),
                 };
 
-                let res = run_agent_loop(agent_config).await;
-                (
-                    shard,
-                    tier,
-                    impact_text,
-                    cache_key,
-                    splits_used,
-                    shard_no,
-                    rate_retries,
-                    shard_task_id,
-                    res,
-                )
+                run_agent_loop(agent_config).await
             });
+            active.insert(worker.id(), (job, cache_key, shard_task_id));
         }
 
-        let Some(joined) = in_flight.join_next().await else {
+        let Some(joined) = in_flight.join_next_with_id().await else {
             break;
         };
-
-        let (
-            shard,
-            tier,
-            impact_text,
-            cache_key,
-            splits_used,
-            shard_no,
-            rate_retries,
-            shard_task_id,
-            agent_result,
-        ) = match joined {
-            Ok(tuple) => tuple,
-            Err(join_err) => {
-                errors.push(format!("shard worker panicked: {join_err}"));
+        let worker_id = match &joined {
+            Ok((id, _)) => *id,
+            Err(e) => e.id(),
+        };
+        let (mut job, cache_key, shard_task_id) =
+            active.remove(&worker_id).expect("registered shard worker");
+        let shard_no = job.shard_no;
+        let agent_result = match joined {
+            Ok((_, result)) => result,
+            Err(e) => {
+                let record = if e.is_cancelled() && strict_incomplete {
+                    job.record("cancelled", Some("peer_incomplete"), 0)
+                } else {
+                    errors.push(format!("shard {shard_no}: worker failed: {e}"));
+                    job.record("failed", Some("worker_error"), 0)
+                };
+                shard_records.push(record);
                 incomplete_shards += 1;
                 continue;
             }
         };
 
-        let attempt = splits_used + 1;
         // Normalize a provider timeout into an incomplete result so the
         // bisect policy applies to it too (smaller shards finish faster).
         let agent_result = match agent_result {
@@ -1098,7 +1124,7 @@ async fn execute_sharded_task_with_plan(
                 crate::agent::AgentResult {
                     messages: vec![],
                     findings: vec![],
-                    usage: Usage::default(),
+                    usage: job.usage.snapshot(),
                     duration_ms: 0,
                     truncated: true,
                     incomplete_reason: Some(IncompleteReason::Timeout),
@@ -1106,11 +1132,13 @@ async fn execute_sharded_task_with_plan(
             }
             // Rate limiting is transient capacity, not a broken shard: update
             // shared backoff window and re-queue the SAME shard.
-            Err(ProviderError::RateLimited(msg)) if rate_retries < MAX_SHARD_RATE_RETRIES => {
-                let backoff = rate_limit_backoff(rate_retries);
+            Err(ProviderError::RateLimited(msg))
+                if !strict_incomplete && job.rate_retries < MAX_SHARD_RATE_RETRIES =>
+            {
+                let backoff = rate_limit_backoff(job.rate_retries);
                 tracing::warn!(
                     shard = shard_no,
-                    retry = rate_retries + 1,
+                    retry = job.rate_retries + 1,
                     backoff_secs = backoff.as_secs(),
                     %msg,
                     "rate limited; backing off and re-queuing shard"
@@ -1118,7 +1146,7 @@ async fn execute_sharded_task_with_plan(
                 eprintln!(
                     "Warning: shard {shard_no} rate limited; retrying in {}s (retry {}/{})",
                     backoff.as_secs(),
-                    rate_retries + 1,
+                    job.rate_retries + 1,
                     MAX_SHARD_RATE_RETRIES
                 );
                 {
@@ -1128,66 +1156,34 @@ async fn execute_sharded_task_with_plan(
                         *guard = Some(target);
                     }
                 }
-                queue.push_back((
-                    shard,
-                    tier,
-                    impact_text,
-                    splits_used,
-                    shard_no,
-                    rate_retries + 1,
-                ));
+                job.rate_retries += 1;
+                queue.push_back(job);
                 continue;
             }
             Err(ProviderError::RateLimited(msg)) => {
                 errors.push(format!(
-                    "shard {shard_no}: rate limited after {MAX_SHARD_RATE_RETRIES} retries: {msg}"
+                    "shard {shard_no}: rate limited after {} retries: {msg}",
+                    job.rate_retries
                 ));
-                shard_records.push(ShardRecord {
-                    shard: shard_no,
-                    files: shard.paths().into_iter().map(str::to_string).collect(),
-                    status: "failed".to_string(),
-                    reason: Some("rate_limited".to_string()),
-                    findings: 0,
-                    tokens: 0,
-                    attempts: attempt + rate_retries,
-                });
+                shard_records.push(job.record("failed", Some("rate_limited"), 0));
                 incomplete_shards += 1;
                 continue;
             }
             Err(e) => {
                 errors.push(format!("shard {shard_no}: agent error: {e}"));
-                shard_records.push(ShardRecord {
-                    shard: shard_no,
-                    files: shard.paths().into_iter().map(str::to_string).collect(),
-                    status: "failed".to_string(),
-                    reason: Some("agent_error".to_string()),
-                    findings: 0,
-                    tokens: 0,
-                    attempts: attempt,
-                });
+                shard_records.push(job.record("failed", Some("agent_error"), 0));
                 incomplete_shards += 1;
                 continue;
             }
         };
 
-        total_usage.input_tokens += agent_result.usage.input_tokens;
-        total_usage.output_tokens += agent_result.usage.output_tokens;
-        total_usage.total_tokens += agent_result.usage.total_tokens;
         let shard_findings_list = agent_result.findings;
         let shard_findings = shard_findings_list.len();
         all_findings.extend(shard_findings_list.clone());
 
         match agent_result.incomplete_reason {
             None => {
-                let record = ShardRecord {
-                    shard: shard_no,
-                    files: shard.paths().into_iter().map(str::to_string).collect(),
-                    status: "complete".to_string(),
-                    reason: None,
-                    findings: shard_findings,
-                    tokens: agent_result.usage.total_tokens,
-                    attempts: attempt,
-                };
+                let record = job.record("complete", None, shard_findings);
                 if let (Some(dir), Some(ck)) = (&effective_cache_dir, &cache_key) {
                     save_shard_cache(dir, ck, &shard_findings_list);
                 }
@@ -1195,10 +1191,10 @@ async fn execute_sharded_task_with_plan(
                     &workspace,
                     &task_id,
                     &ShardCheckpointEntry {
-                        shard_key: shard_key(&shard),
+                        shard_key: shard_key(&job.shard),
                         record: record.clone(),
                         findings: shard_findings_list,
-                        usage: agent_result.usage.clone(),
+                        usage: job.usage.snapshot(),
                     },
                 );
                 shard_records.push(record);
@@ -1215,95 +1211,47 @@ async fn execute_sharded_task_with_plan(
                         | IncompleteReason::Length
                         | IncompleteReason::Timeout
                 );
-                let can_bisect = bisectable
+                if bisectable
                     && sharding.on_shard_incomplete == ShardIncompletePolicy::Bisect
-                    && splits_used < sharding.max_splits
-                    && crate::shard::bisect_shard(&shard).is_some();
-
-                if can_bisect {
-                    tracing::warn!(
-                        shard = shard_no,
-                        reason = reason.as_str(),
-                        split = splits_used + 1,
-                        "shard incomplete; bisecting and retrying"
-                    );
-                    let (left, right) = crate::shard::bisect_shard(&shard).expect("checked above");
-                    let left_impacts = crate::blast_radius::format_impact_radius(
-                        &crate::blast_radius::find_unchanged_callers(
-                            &workspace,
-                            &left.files,
-                            &all_changed_paths,
-                            &sharding.blast_radius,
-                        ),
-                    );
-                    let right_impacts = crate::blast_radius::format_impact_radius(
-                        &crate::blast_radius::find_unchanged_callers(
-                            &workspace,
-                            &right.files,
-                            &all_changed_paths,
-                            &sharding.blast_radius,
-                        ),
-                    );
-                    let left_tier = classify_shard_tier(&left, &risk_hits, left_impacts.is_some());
-                    let right_tier =
-                        classify_shard_tier(&right, &risk_hits, right_impacts.is_some());
-                    queue.push_back((
-                        left,
-                        left_tier,
-                        left_impacts,
-                        splits_used + 1,
-                        shard_no,
-                        rate_retries,
-                    ));
-                    queue.push_back((
-                        right,
-                        right_tier,
-                        right_impacts,
-                        splits_used + 1,
-                        shard_no,
-                        rate_retries,
-                    ));
-                    continue;
+                    && job.splits_used < sharding.max_splits
+                {
+                    if let Some((left, right)) = crate::shard::bisect_shard(&job.shard) {
+                        tracing::warn!(
+                            shard = shard_no,
+                            reason = reason.as_str(),
+                            split = job.splits_used + 1,
+                            "shard incomplete; bisecting and retrying"
+                        );
+                        for shard in [left, right] {
+                            let impacts = crate::blast_radius::find_unchanged_callers(
+                                &workspace,
+                                &shard.files,
+                                &all_changed_paths,
+                                &sharding.blast_radius,
+                            );
+                            let impact_text = crate::blast_radius::format_impact_radius(&impacts);
+                            let tier =
+                                classify_shard_tier(&shard, &risk_hits, impact_text.is_some());
+                            queue.push_back(ShardJob {
+                                shard,
+                                tier,
+                                impact_text,
+                                shard_no,
+                                splits_used: job.splits_used + 1,
+                                rate_retries: 0,
+                                usage: UsageCounter::default(),
+                            });
+                        }
+                        continue;
+                    }
                 }
-
-                if sharding.on_shard_incomplete == ShardIncompletePolicy::Fail {
-                    errors.push(format!(
-                        "shard {shard_no} incomplete (incomplete_reason={}); \
-                         failing closed (on_shard_incomplete=fail)",
-                        reason.as_str()
-                    ));
-                    strict_incomplete = true;
-                    incomplete_shards += 1;
-                    shard_records.push(ShardRecord {
-                        shard: shard_no,
-                        files: shard.paths().into_iter().map(str::to_string).collect(),
-                        status: "incomplete".to_string(),
-                        reason: Some(reason.as_str().to_string()),
-                        findings: shard_findings,
-                        tokens: agent_result.usage.total_tokens,
-                        attempts: attempt,
-                    });
-                    in_flight.abort_all();
-                    queue.clear();
-                    break;
-                }
-
                 errors.push(format!(
-                    "shard {shard_no} ({}) incomplete after {} attempt(s): incomplete_reason={}",
-                    shard.paths().join(", "),
-                    attempt,
+                    "shard {shard_no} ({}) incomplete: incomplete_reason={}",
+                    job.shard.paths().join(", "),
                     reason.as_str()
                 ));
                 incomplete_shards += 1;
-                shard_records.push(ShardRecord {
-                    shard: shard_no,
-                    files: shard.paths().into_iter().map(str::to_string).collect(),
-                    status: "incomplete".to_string(),
-                    reason: Some(reason.as_str().to_string()),
-                    findings: shard_findings,
-                    tokens: agent_result.usage.total_tokens,
-                    attempts: attempt,
-                });
+                shard_records.push(job.record("incomplete", Some(reason.as_str()), shard_findings));
             }
         }
     }
@@ -1334,16 +1282,18 @@ async fn execute_sharded_task_with_plan(
     } else {
         RunStatus::Complete
     };
-    let reason_code = (incomplete_shards > 0).then_some("shard_incomplete");
-    let exit_code = if strict_incomplete {
-        2
-    } else if gate_result.exit_code != 0 {
-        gate_result.exit_code
-    } else if incomplete_shards > 0 {
-        2
-    } else {
-        0
-    };
+    let incomplete_reason = (incomplete_shards > 0).then_some(IncompleteReason::ShardIncomplete);
+    let reason_code = incomplete_reason.map(|r| r.as_str());
+    let exit_code =
+        if incomplete_shards > 0 && sharding.on_shard_incomplete == ShardIncompletePolicy::Fail {
+            2
+        } else if gate_result.exit_code != 0 {
+            gate_result.exit_code
+        } else if incomplete_shards > 0 {
+            2
+        } else {
+            0
+        };
 
     if exit_code == 0 && !options.preserve_archives {
         clear_shard_checkpoint(&workspace, &task_id);
@@ -1360,17 +1310,9 @@ async fn execute_sharded_task_with_plan(
 
     // The sharded run always writes a summary — it is the aggregation
     // contract CI consumes (per-shard statuses + overall status).
-    let summary_path = config.summary.clone().unwrap_or_else(|| {
-        config.output.with_file_name(
-            config
-                .output
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string() + ".summary.json")
-                .unwrap_or_else(|| "clausura-summary.json".into()),
-        )
-    });
+    let total_usage = run_usage.snapshot();
     write_sharded_summary(
-        &summary_path,
+        &sharded_summary_path(config),
         &task_id,
         status,
         reason_code,
@@ -1378,7 +1320,7 @@ async fn execute_sharded_task_with_plan(
         exit_code,
         &total_usage,
         start.elapsed().as_millis() as u64,
-        &shard_records,
+        shard_records,
         verification.as_ref(),
     );
 
@@ -1401,9 +1343,21 @@ async fn execute_sharded_task_with_plan(
         errors,
         violations: gate_result.violations,
         status,
-        incomplete_reason: None,
+        incomplete_reason,
         verification,
     }
+}
+
+fn sharded_summary_path(config: &Config) -> std::path::PathBuf {
+    config.summary.clone().unwrap_or_else(|| {
+        config.output.with_file_name(
+            config
+                .output
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string() + ".summary.json")
+                .unwrap_or_else(|| "clausura-summary.json".into()),
+        )
+    })
 }
 
 /// Write the sharded run summary JSON (always written for sharded runs).
@@ -1447,7 +1401,12 @@ fn checkpoint_thread_id(task_id: &str, workspace: &Path) -> String {
     format!("{task_id}@{}", root.display())
 }
 
-async fn execute_single_task(config: &Config, options: ExecutionOptions) -> ExecutionReport {
+async fn execute_single_task(
+    config: &Config,
+    options: ExecutionOptions,
+    review_range: Option<&(String, String)>,
+    run_usage: &UsageCounter,
+) -> ExecutionReport {
     let start = Instant::now();
     let task_id = config.task.id.clone();
 
@@ -1505,21 +1464,14 @@ async fn execute_single_task(config: &Config, options: ExecutionOptions) -> Exec
             .with_event_log(event_log.clone()),
     );
 
-    let mut tools = default_tools(
+    let mut tools = default_tools_for_range(
         config.workspace.clone(),
         &config.task.tool_allowlist,
         config.task.shell_timeout_secs,
         &config.task.shell_env_passthrough,
         Some(spill_store.clone()),
+        review_range,
     );
-
-    if let Some(range) = &config.review_range {
-        tools.register(
-            crate::tools::GitDiffTool::new(config.workspace.clone())
-                .with_review_range(range.clone())
-                .with_spill_maybe(Some(spill_store.clone())),
-        );
-    }
 
     // Progressive skill disclosure: bodies served by read_skill on demand.
     if !config.task.skills.is_empty() {
@@ -1618,7 +1570,7 @@ async fn execute_single_task(config: &Config, options: ExecutionOptions) -> Exec
                 from_event_log.unwrap_or_else(|| vec![default_initial_user_msg()])
             }
         }
-    } else if config.review_range.is_some() {
+    } else if review_range.is_some() {
         // The review_range prompt appended below serves as the initial User
         // turn, avoiding duplicate instructions alongside the system prompt.
         Vec::new()
@@ -1630,7 +1582,7 @@ async fn execute_single_task(config: &Config, options: ExecutionOptions) -> Exec
         initial_messages.retain(|message| message.role != Role::System);
     }
 
-    if let Some((base, head)) = &config.review_range {
+    if let Some((base, head)) = review_range {
         let pr_meta = crate::ci::collect_pr_metadata(&config.workspace, Some(base));
         if let Some(pr_brief) = crate::ci::format_untrusted_pr_context(&pr_meta) {
             initial_messages.push(Message::new(Role::User, pr_brief));
@@ -1655,9 +1607,10 @@ async fn execute_single_task(config: &Config, options: ExecutionOptions) -> Exec
         initial_messages.push(Message::new(Role::User, hint.clone()));
     }
 
+    let review_provider = run_usage.track(provider.clone());
     let agent_config = AgentConfig {
         contract: &config.task,
-        provider: provider.as_ref(),
+        provider: review_provider.as_ref(),
         tools: &tools,
         initial_messages,
         workspace_root: config.workspace.clone(),
@@ -2412,7 +2365,7 @@ mod tests {
     fn test_detect_lsp_tools_no_lsp_tools_returns_none() {
         // Only built-in tools (read_file, git_diff, etc.) — no LSP hint.
         let tmp = TempDir::new().unwrap();
-        let registry = default_tools(tmp.path().to_path_buf(), &[], 120, &[], None);
+        let registry = crate::tools::default_tools(tmp.path().to_path_buf(), &[], 120, &[], None);
         let hint = detect_lsp_tools(&registry);
         assert!(hint.is_none(), "no LSP tools configured → no hint");
     }
@@ -2710,13 +2663,41 @@ mod tests {
         (200, body.to_string())
     }
 
+    fn git_diff_reply(path: &str) -> (u16, String) {
+        let (status, body) = openai_reply("", "tool_calls");
+        let mut reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        reply["choices"][0]["message"]["tool_calls"] = serde_json::json!([{
+            "id": "diff-1", "type": "function",
+            "function": { "name": "git_diff", "arguments": serde_json::json!({
+                "path": path, "context": 6
+            }).to_string() }
+        }]);
+        (status, reply.to_string())
+    }
+
     async fn spawn_mock_llm(responses: Vec<(u16, String)>) -> MockLlmServer {
+        let queue = std::sync::Mutex::new(VecDeque::from(responses));
+        spawn_mock_llm_with(move |_| {
+            let reply = queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| openai_reply(r#"{"findings":[]}"#, "stop"));
+            std::future::ready(reply)
+        })
+        .await
+    }
+
+    async fn spawn_mock_llm_with<F, Fut>(respond: F) -> MockLlmServer
+    where
+        F: Fn(serde_json::Value) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, String)> + Send + 'static,
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let queue = Arc::new(std::sync::Mutex::new(VecDeque::from(responses)));
-        let requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let respond = Arc::new(respond);
+        let requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
         let reqs_clone = requests.clone();
 
         let handle = tokio::spawn(async move {
@@ -2724,7 +2705,7 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
-                let queue = queue.clone();
+                let respond = respond.clone();
                 let reqs = reqs_clone.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
@@ -2755,17 +2736,13 @@ mod tests {
                             }
                         }
                     }
-                    if let Some(he) = header_end {
-                        let body_bytes = &buf[he..buf.len().min(he + content_len)];
-                        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
-                            reqs.lock().unwrap().push(json);
-                        }
-                    }
-                    let (status, body) = queue
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or_else(|| openai_reply("{\"findings\":[]}", "stop"));
+                    let Some(he) = header_end else { return };
+                    let body_bytes = &buf[he..buf.len().min(he + content_len)];
+                    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body_bytes) else {
+                        return;
+                    };
+                    reqs.lock().unwrap().push(json.clone());
+                    let (status, body) = respond(json).await;
                     let reason = match status {
                         200 => "OK",
                         429 => "Too Many Requests",
@@ -3149,6 +3126,205 @@ mod tests {
         assert_eq!(rep4.exit_code, 0);
         assert_eq!(rep4.token_usage.total_tokens, 150);
         assert_eq!(server4.requests.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn git_diff_uses_planned_commits_in_shards_and_auto_single_reviews() {
+        for (mode, pinned) in [
+            (ShardingMode::Always, false),
+            (ShardingMode::Auto, false),
+            (ShardingMode::Always, true),
+        ] {
+            let (_tmp, root) = setup_repo_with_pr().await;
+            let range = resolve_review_range(&root, "HEAD~1").await.unwrap();
+            let expected = run_git_output(
+                &root,
+                &["diff", "--unified=6", &range.0, &range.1, "--", "plain.txt"],
+            )
+            .await
+            .unwrap();
+            assert!(expected.contains("+hello world"));
+            if pinned {
+                std::fs::write(root.join("plain.txt"), "later HEAD\n").unwrap();
+                git_cmd(
+                    &root,
+                    &["commit", "-am", "move head after resolving CLI range"],
+                )
+                .await;
+            }
+            std::fs::write(root.join("plain.txt"), "staged edit\n").unwrap();
+            git_cmd(&root, &["add", "plain.txt"]).await;
+            std::fs::write(root.join("plain.txt"), "worktree edit\n").unwrap();
+
+            let server = spawn_mock_llm(vec![
+                git_diff_reply("plain.txt"),
+                openai_reply(r#"{"findings":[]}"#, "stop"),
+            ])
+            .await;
+            let mut cfg = make_mock_config(&root, &server.base_url, "range");
+            let mut sharding = sharding_cfg(if pinned { "HEAD" } else { "HEAD~1" });
+            sharding.mode = mode;
+            sharding.paths = vec!["plain.txt".into()];
+            cfg.task.sharding = Some(sharding);
+            cfg.review_range = pinned.then_some(range);
+            assert_eq!(execute_task(&cfg).await.status, RunStatus::Complete);
+            let requests = server.requests.lock().unwrap();
+            let messages = requests[1]["messages"].as_array().unwrap();
+            let output = messages.iter().find(|m| m["role"] == "tool").unwrap();
+            assert_eq!(output["content"], expected);
+            if mode == ShardingMode::Always {
+                let initial = requests[0]["messages"].as_array().unwrap().last().unwrap()
+                    ["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(initial.contains("+hello world"));
+                assert!(!initial.contains("later HEAD"));
+            }
+        }
+    }
+
+    fn has_tool_result(request: &serde_json::Value) -> bool {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool")
+    }
+
+    #[tokio::test]
+    async fn strict_failure_accounts_for_failed_cancelled_and_queued_shards() {
+        let (_tmp, root) = setup_repo_with_pr().await;
+        std::fs::write(root.join("third.txt"), "another shard\n").unwrap();
+        git_cmd(&root, &["add", "third.txt"]).await;
+        git_cmd(&root, &["commit", "--amend", "--no-edit"]).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let server = spawn_mock_llm_with(move |req| {
+            let barrier = barrier.clone();
+            async move {
+                if !has_tool_result(&req) {
+                    return git_diff_reply("plain.txt");
+                }
+                // Both workers have consumed their first response before the error.
+                if barrier.wait().await.is_leader() {
+                    (400, "permanent request error".into())
+                } else {
+                    std::future::pending().await
+                }
+            }
+        })
+        .await;
+        let mut cfg = make_mock_config(&root, &server.base_url, "cancel-test");
+        let mut sharding = sharding_cfg("HEAD~1");
+        sharding.contract_summary.enabled = false;
+        sharding.concurrency = 2;
+        sharding.max_files_per_shard = 1;
+        sharding.on_shard_incomplete = ShardIncompletePolicy::Fail;
+        cfg.task.sharding = Some(sharding);
+
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.exit_code, 2);
+        assert_eq!(
+            report.incomplete_reason,
+            Some(IncompleteReason::ShardIncomplete)
+        );
+        assert_eq!(
+            report.token_usage,
+            Usage {
+                input_tokens: 240,
+                output_tokens: 60,
+                total_tokens: 300
+            }
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cfg.summary.unwrap()).unwrap()).unwrap();
+        assert_eq!(
+            summary["token_usage"],
+            serde_json::to_value(report.token_usage).unwrap()
+        );
+        let rows = summary["shards"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (status, tokens, attempts) in
+            [("failed", 150, 1), ("cancelled", 150, 1), ("skipped", 0, 0)]
+        {
+            let row = rows.iter().find(|r| r["status"] == status).unwrap();
+            assert_eq!(row["tokens"], tokens);
+            assert_eq!(row["attempts"], attempts);
+        }
+        assert_eq!(server.requests.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn deadlines_keep_usage_from_earlier_responses() {
+        for sharded in [false, true] {
+            let (_tmp, root) = setup_repo_with_pr().await;
+            let server = spawn_mock_llm_with(|req| async move {
+                if has_tool_result(&req) {
+                    return std::future::pending().await;
+                }
+                git_diff_reply("plain.txt")
+            })
+            .await;
+            let mut cfg = make_mock_config(&root, &server.base_url, "timeout-usage");
+            if sharded {
+                let mut sharding = sharding_cfg("HEAD~1");
+                sharding.contract_summary.enabled = false;
+                sharding.per_shard.timeout_secs = Some(1);
+                sharding.on_shard_incomplete = ShardIncompletePolicy::Fail;
+                cfg.task.sharding = Some(sharding);
+            } else {
+                cfg.task.timeout_secs = 1;
+            }
+            let report = execute_task(&cfg).await;
+            assert_eq!(report.exit_code, 2);
+            assert_eq!(report.token_usage.total_tokens, 150);
+            let summary: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(cfg.summary.unwrap()).unwrap()).unwrap();
+            assert_eq!(summary["token_usage"]["total_tokens"], 150);
+            if sharded {
+                assert_eq!(summary["shards"][0]["reason"], "timeout");
+                assert_eq!(summary["shards"][0]["tokens"], 150);
+            } else {
+                assert_eq!(summary["reason"], "timeout");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn overall_shard_timeout_replaces_default_summary_with_acknowledged_usage() {
+        let (_tmp, root) = setup_repo_with_pr().await;
+        let server = spawn_mock_llm_with(|req| async move {
+            if has_tool_result(&req) {
+                return std::future::pending().await;
+            }
+            git_diff_reply("plain.txt")
+        })
+        .await;
+        let mut cfg = make_mock_config(&root, &server.base_url, "shard-deadline");
+        cfg.summary = None;
+        cfg.task.timeout_secs = 1;
+        let mut sharding = sharding_cfg("HEAD~1");
+        sharding.contract_summary.enabled = false;
+        sharding.concurrency = 1;
+        sharding.max_files_per_shard = 1;
+        sharding.per_shard.timeout_secs = Some(30);
+        cfg.task.sharding = Some(sharding);
+        let path = root.join("out.sarif.summary.json");
+        std::fs::write(&path, r#"{"status":"complete"}"#).unwrap();
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.status, RunStatus::Error);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(summary["status"], "error");
+        assert_eq!(summary["reason"], "timeout");
+        assert_eq!(summary["token_usage"]["total_tokens"], 150);
+        let rows = summary["shards"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|r| r["status"] == "cancelled" && r["tokens"] == 150 && r["reason"] == "timeout"));
+        assert!(rows
+            .iter()
+            .any(|r| r["status"] == "skipped" && r["tokens"] == 0));
     }
 
     #[tokio::test]

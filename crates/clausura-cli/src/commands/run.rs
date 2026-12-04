@@ -191,6 +191,13 @@ pub async fn execute(args: RunArgs) -> i32 {
             config.task.vendor.effective_base_url()
         );
         eprintln!("  {} {}", "Token budget:".bold(), config.task.token_budget);
+        if let Some(max_output) = config.task.max_output_tokens {
+            eprintln!(
+                "  {} {}",
+                "Max output tokens per response:".bold(),
+                max_output
+            );
+        }
         if let Some(max_total) = config.task.max_total_tokens {
             eprintln!("  {} {}", "Max total tokens:".bold(), max_total);
         }
@@ -253,7 +260,9 @@ pub async fn execute(args: RunArgs) -> i32 {
 
     step(4, total_steps, "Processing results...");
 
-    if report.exit_code == 0 {
+    if report.status == clausura_core::types::RunStatus::Incomplete {
+        eprintln!("{} Review incomplete", "Warning:".yellow().bold());
+    } else if report.exit_code == 0 {
         eprintln!("{} Task completed successfully", "Success:".green().bold());
     } else {
         eprintln!("{} Task failed", "Error:".red().bold());

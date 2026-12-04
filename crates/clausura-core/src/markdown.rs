@@ -16,26 +16,34 @@ impl MarkdownFormatter {
         let mut out = String::new();
         let _ = writeln!(out, "{PR_COMMENT_MARKER}");
 
-        let (verdict_label, status_text) = match report.exit_code {
-            0 => ("Passed", "complete"),
-            1 => ("Gate violated", "gate_failed"),
-            2 => match report.status {
-                RunStatus::Incomplete => ("Review incomplete", "incomplete"),
-                _ => ("Runtime error", "error"),
-            },
-            3 => ("Invalid configuration", "config_error"),
-            _ => ("Execution failed", "error"),
+        let (verdict_label, status_text) = match report.status {
+            RunStatus::Incomplete => {
+                let gate_failed = report.exit_code == 1
+                    || report
+                        .violations
+                        .iter()
+                        .any(|v| v.action == GateAction::Fail);
+                if gate_failed {
+                    ("Review incomplete · Gate violated", "incomplete")
+                } else {
+                    ("Review incomplete", "incomplete")
+                }
+            }
+            RunStatus::Complete if report.exit_code == 1 => ("Gate violated", "complete"),
+            RunStatus::Complete => ("Passed", "complete"),
+            RunStatus::Error if report.exit_code == 3 => ("Invalid configuration", "error"),
+            RunStatus::Error => ("Runtime error", "error"),
         };
 
         let _ = writeln!(out, "### Clausura Review — {task_name}\n");
         let _ = writeln!(
             out,
-            "**{verdict_label}** (exit code {}, status: `{}`).\n",
+            "**{verdict_label}** (exit code {}, status: `{status_text}`{}).\n",
             report.exit_code,
             report
                 .incomplete_reason
-                .map(|r| format!("{status_text}: {}", r.as_str()))
-                .unwrap_or_else(|| status_text.to_string())
+                .map(|r| format!(", reason: `{}`", r.as_str()))
+                .unwrap_or_default()
         );
 
         let errors_n = count_severity(&report.findings, &Severity::Error);
@@ -241,5 +249,27 @@ mod tests {
         MarkdownFormatter::write_to_file(&sample_report(), "sec", &path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("Clausura Review — sec"));
+    }
+
+    #[test]
+    fn incomplete_headline_preserves_coverage_and_gate_for_every_exit_code() {
+        let mut report = sample_report();
+        report.status = RunStatus::Incomplete;
+        report.incomplete_reason = Some(crate::types::IncompleteReason::ShardIncomplete);
+        for exit in [1, 2] {
+            report.exit_code = exit;
+            let md = MarkdownFormatter::render(&report, "review");
+            let headline = md.lines().find(|line| line.starts_with("**")).unwrap();
+            assert!(headline.contains("Review incomplete · Gate violated"));
+            assert!(headline.contains("status: `incomplete`"));
+            assert!(headline.contains("reason: `shard_incomplete`"));
+        }
+        report.violations.clear();
+        for exit in [0, 2] {
+            report.exit_code = exit;
+            let md = MarkdownFormatter::render(&report, "review");
+            assert!(md.contains("**Review incomplete**"));
+            assert!(!md.contains("**Passed**"));
+        }
     }
 }
