@@ -587,7 +587,7 @@ impl Config {
         let (yaml_task, config_path) = if let Some(ref path) = yaml_path {
             let content = std::fs::read_to_string(path)
                 .map_err(|e| ConfigError::FileNotFound(format!("{}: {}", path.display(), e)))?;
-            let yaml: YamlConfig = serde_yaml::from_str(&content)
+            let yaml: YamlConfig = yaml_serde::from_str(&content)
                 .map_err(|e| ConfigError::ParseError(format!("YAML error: {}", e)))?;
             validate_yaml(&yaml)?;
             (yaml.task, Some(path.clone()))

@@ -837,8 +837,10 @@ clausura/
 ### Dependencies
 
 - **CLI**: clap (arg parsing), colored (terminal output)
-- **Core**: tokio (async), serde/serde_json/serde_yaml (serialization), reqwest (HTTP), rusqlite (checkpoints), rmp-serde (binary serialization), regex-lite (grep pattern matching)
+- **Core**: tokio (async), serde/serde_json/yaml_serde (serialization), reqwest (HTTP), rusqlite (checkpoints), rmp-serde (binary serialization), regex-lite (grep pattern matching)
 - **LLM**: OpenAI-compatible chat completions API (works with OpenAI, DeepSeek, Groq, Ollama, etc.)
+
+Rust callers that use `serde_yaml::Value` with `EvalVariant::config_overrides` or `eval::deep_merge` should switch to `clausura_core::eval::YamlValue`.
 
 ## License
 
