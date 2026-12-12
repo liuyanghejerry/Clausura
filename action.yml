@@ -4,7 +4,7 @@ author: 'liuyanghejerry'
 
 inputs:
   version:
-    description: 'Clausura version to install (e.g. "1.0.8" or "latest")'
+    description: 'Clausura version to install (e.g. "2.0.0" or "latest")'
     required: false
     default: 'latest'
   config:

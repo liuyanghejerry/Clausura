@@ -176,7 +176,7 @@ jobs:
           persist-credentials: false
 
       - name: Run Clausura review
-        uses: liuyanghejerry/Clausura@v1
+        uses: liuyanghejerry/Clausura@v2
         with:
           config: .clausura.yaml
           api_key: ${{ secrets.LLM_API_KEY }}

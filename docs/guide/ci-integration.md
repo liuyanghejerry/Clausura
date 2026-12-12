@@ -43,7 +43,7 @@ jobs:
       # Install configured MCP servers / language servers here, before review.
       - name: Review committed PR changes
         id: clausura
-        uses: liuyanghejerry/Clausura@v1
+        uses: liuyanghejerry/Clausura@v2
         with:
           config: .clausura.yaml
           api_key: ${{ secrets.LLM_API_KEY }}
@@ -298,7 +298,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: liuyanghejerry/Clausura@v1
+      - uses: liuyanghejerry/Clausura@v2
         with:
           config: .clausura/security.yaml
           api_key: ${{ secrets.LLM_API_KEY }}
@@ -311,7 +311,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: liuyanghejerry/Clausura@v1
+      - uses: liuyanghejerry/Clausura@v2
         with:
           config: .clausura/i18n.yaml
           api_key: ${{ secrets.LLM_API_KEY }}

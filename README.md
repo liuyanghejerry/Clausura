@@ -489,7 +489,7 @@ jobs:
       # Install configured MCP servers / language servers here, before review.
       - name: Review committed PR changes
         id: clausura
-        uses: liuyanghejerry/Clausura@v1
+        uses: liuyanghejerry/Clausura@v2
         with:
           config: .clausura.yaml
           api_key: ${{ secrets.LLM_API_KEY }}
@@ -629,7 +629,7 @@ Clausura Action** in the complete workflow above:
 
 - name: Run review with LSP
   id: clausura
-  uses: liuyanghejerry/Clausura@v1
+  uses: liuyanghejerry/Clausura@v2
   with:
     config: examples/mcp-lsp-review.yaml
     api_key: ${{ secrets.LLM_API_KEY }}
