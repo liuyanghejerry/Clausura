@@ -49,11 +49,17 @@ jobs:
             cp ../../../dist/clausura-${{ matrix.target }}.tar.gz ../../../dist/clausura-${{ matrix.compat_alias }}.tar.gz
           fi
 
+      - name: Export native fd for the Docker image
+        if: runner.os == 'Linux'
+        run: |
+          docker buildx build --target fd-binary --output "type=local,dest=$RUNNER_TEMP/clausura-fd" .
+          install -m 755 "$RUNNER_TEMP/clausura-fd/fd" dist/fd
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: clausura-${{ matrix.target }}
-          path: dist/clausura-*.tar.gz
+          path: dist/
 
   release:
     name: Create Release
@@ -111,20 +117,15 @@ jobs:
 
       - name: Stage multi-arch binaries
         run: |
-          mkdir -p docker-ctx/linux/amd64 docker-ctx/linux/arm64
-          find docker-bins -name 'clausura-x86_64-unknown-linux-musl.tar.gz' -exec tar xzf {} -C docker-ctx/linux/amd64 clausura \;
-          find docker-bins -name 'clausura-aarch64-unknown-linux-musl.tar.gz' -exec tar xzf {} -C docker-ctx/linux/arm64 clausura \;
-          test -x docker-ctx/linux/amd64/clausura && test -x docker-ctx/linux/arm64/clausura
-          cat > docker-ctx/Dockerfile <<'EOF'
-          FROM alpine:latest
-          RUN apk add --no-cache ca-certificates git
-          LABEL org.opencontainers.image.source="https://github.com/liuyanghejerry/Clausura"
-          ARG TARGETPLATFORM
-          COPY ${TARGETPLATFORM}/clausura /usr/local/bin/clausura
-          WORKDIR /workspace
-          ENTRYPOINT ["/usr/local/bin/clausura"]
-          CMD ["--help"]
-          EOF
+          stage_binaries() {
+            dest="docker-ctx/bin/linux/$1"
+            artifact="docker-bins/clausura-$2-unknown-linux-musl"
+            mkdir -p "$dest"
+            tar xzf "$artifact/clausura-$2-unknown-linux-musl.tar.gz" -C "$dest" clausura
+            install -m 755 "$artifact/fd" "$dest/fd"
+          }
+          stage_binaries amd64 x86_64
+          stage_binaries arm64 aarch64
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -142,7 +143,9 @@ jobs:
       - name: Build and push (linux/amd64, linux/arm64)
         uses: docker/build-push-action@v7
         with:
-          context: docker-ctx
+          context: .
+          build-contexts: release-binaries=./docker-ctx
+          build-args: BINARY_SOURCE=release-binaries
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
