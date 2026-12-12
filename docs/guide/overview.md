@@ -131,7 +131,7 @@ The LLM is instructed to output findings as a JSON array. Clausura validates eve
 ┌────────────────────────────┐
 │  Tools (sandboxed)         │
 │  read_file | list_files    │
-│  grep | git_diff           │
+│  rg | fd | grep | git_diff │
 │  shell_exec (allowlisted)  │
 └────────────────────────────┘
 ```
@@ -141,7 +141,7 @@ The LLM is instructed to output findings as a JSON array. Clausura validates eve
 - **Provider**: Abstracts over LLM APIs (OpenAI-compatible, Anthropic Messages, Custom). Handles auth, retries, and response parsing.
 - **Agent Loop**: The bounded reason→act→observe cycle. Manages context window truncation, archive hints, and checkpoint saves.
 - **Context Manager**: Tracks token usage, truncates older messages to stay within `token_budget`, archives dropped context.
-- **Tool Registry**: Five built-in tools with sandboxing — path confinement, command allowlisting, environment scrubbing.
+- **Tool Registry** provides workspace-scoped reads and searches, Git diffs, and allowlisted command execution with a scrubbed environment.
 - **Rule Engine**: Deterministic counting engine. No LLM. Pure logic.
 - **SARIF Formatter**: Writes findings to `clausura-output.sarif` in SARIF v2.1.0 format.
 - **Snapshot Manager**: SQLite-based checkpoint store for crash recovery (`--resume`).

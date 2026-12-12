@@ -61,6 +61,8 @@ docker pull ghcr.io/liuyanghejerry/clausura
 docker run --rm -v $(pwd):/workspace ghcr.io/liuyanghejerry/clausura run
 ```
 
+The runtime image includes `rg`, `fd`, and `jq` for allowlisted `shell_exec` commands.
+
 ### From source
 
 ```bash
@@ -716,12 +718,18 @@ Built-in tools plus on-demand skill loading and incremental finding persistence:
 | `read_file`   | Read a file relative to workspace root, with optional `offset`/`limit` for line-range reading | Blocks absolute paths, `..` traversal, symlink escapes |
 | `list_files`  | List directory contents, with recursive depth, glob filtering, and optional file sizes | Sandboxed to workspace; skips `.clausura/` |
 | `grep`        | Search text patterns across files with literal or regex mode, extension filtering, and binary-skip | Auto-excludes `.git`, `target`, `.clausura`, `node_modules` |
+| `rg`          | Search file contents with ripgrep and return `path:line:text`. Omit `pattern` to list files | Workspace-relative paths and repository ignore rules |
+| `fd`          | Find files and directories by basename regex, with smart case matching | Same workspace scope as `rg` |
 | `git_diff`    | Run `git diff` with optional base ref, staged mode, a `path` filter for a single file's diff, and a `context` line count per hunk | Operates inside workspace only  |
 | `shell_exec`  | Execute an allowed command (argv form, no shell) | Restricted to `tool_allowlist` argv prefixes; dangerous flags denied; scrubbed env |
 | `read_skill`  | Load a configured review skill's full body by name (progressive disclosure) | Only serves skills resolved from `skill_prompts` at config load; no filesystem access |
 | `report_finding` | Persist a schema-validated finding incrementally during the loop (and warn on non-configured gating `rule_id`s) | Writes only to in-memory store and task ledger; no arbitrary filesystem access |
 
-Batches of multiple built-in read-only tool calls (`read_file`, `list_files`, `grep`, `git_diff`, `read_skill`) execute concurrently while preserving result order; side-effecting or external tools (`shell_exec`, `report_finding`, MCP) execute serially.
+`rg` and `fd` are compiled into the CLI and work with an empty `tool_allowlist`. For example, call `rg` with `{"pattern":"^pub fn","glob":"*.rs"}` to locate Rust functions, or `fd` with `{"pattern":"^Cargo\\.toml$"}` to locate manifests. Both accept a workspace-relative `path` (default `.`), `glob`, `fixed_strings`, `ignore_case`, and `max_results` (default 50, maximum 200).
+
+Recursive searches respect workspace `.gitignore` and `.ignore` files, plus `.rgignore` for `rg` and `.fdignore` for `fd`. Set `hidden: true` to include dotfiles. Traversal skips symlinks, `.git`, and `.clausura`.
+
+Batches of multiple built-in read-only tool calls (`read_file`, `list_files`, `grep`, `rg`, `fd`, `git_diff`, `read_skill`) execute concurrently and preserve result order. Side-effecting or external tools (`shell_exec`, `report_finding`, MCP) execute serially.
 
 The `shell_exec` tool is locked by default (empty allowlist = no commands). Explicitly list allowed commands to enable it. It takes an `argv` array (e.g. `{"argv": ["git", "status"]}`) and executes `argv[0]` directly **without a shell** — shell metacharacters like `;`, `|`, `$()` or `>` are passed through as literal arguments and have no effect, so they cannot be used to bypass the allowlist. Commands run with `current_dir` set to the workspace root, but allowed commands can access paths outside the workspace via arguments.
 
@@ -733,7 +741,7 @@ The `shell_exec` tool is locked by default (empty allowlist = no commands). Expl
 
 **Per-command timeout.** Each command is killed after `shell_timeout_secs` (default 120; override with `--shell-timeout` or `CLAUSURA_SHELL_TIMEOUT`) and the tool returns a `Command timed out after Ns and was killed` result.
 
-Tool outputs are truncated at 1000 lines or a dynamic byte limit scaled to `token_budget` (~25% of budget, clamped to `[2 KiB, 32 KiB]`), whichever comes first. For `git_diff`, `shell_exec`, `list_files`, `grep`, and MCP tools, a spill store writes the *full* output to `{workspace}/.clausura/archives/tool-output-{task_id}-{seq}.txt`, and the truncated result carries a locator hint for paging with `read_file`. `read_file` itself instead points to the original file and the exact next `offset`, so unread lines are never misrepresented as a complete spill file. When no spill is available, the marker asks the agent to narrow the query or page with `offset`/`limit`. When approaching `token_budget`, older oversized tool outputs are pruned in place (preserving a short preview and locator line, and leaving the latest tool batch intact) before falling back to full message truncation.
+Tool outputs are truncated at 1000 lines or a dynamic byte limit scaled to `token_budget` (~25% of budget, clamped to `[2 KiB, 32 KiB]`), whichever comes first. For `git_diff`, `shell_exec`, `list_files`, `grep`, `rg`, `fd`, and MCP tools, a spill store writes the *full* tool result to `{workspace}/.clausura/archives/tool-output-{task_id}-{seq}.txt`, and the truncated result carries a locator hint for paging with `read_file`. `read_file` itself instead points to the original file and the exact next `offset`, so unread lines are never misrepresented as a complete spill file. When no spill is available, the marker asks the agent to narrow the query or page with `offset`/`limit`. When approaching `token_budget`, older oversized tool outputs are pruned in place (preserving a short preview and locator line, and leaving the latest tool batch intact) before falling back to full message truncation.
 
 The agent loop also detects **repeat tool calls** (same tool, same arguments — argument order normalized): at 3/5/8 identical consecutive invocations it injects an escalating advisory reminder, so the model breaks out of loops before `max_iterations` expires.
 
@@ -809,7 +817,8 @@ clausura/
         skills.rs               # Progressive-disclosure review skill loader
         snapshot.rs             # Snapshot manager (save/restore)
         suppression.rs          # Inline `clausura-ignore:` & `.clausura-baseline.json`
-        tools.rs                # Tool sandbox (read_file, git_diff, shell_exec, list_files, grep, report_finding)
+        tools.rs                # Built-in tool registry and sandbox
+        tools/search.rs         # Workspace-scoped rg and fd tools
         types.rs                # Core type definitions
     clausura-cli/               # CLI binary
       src/

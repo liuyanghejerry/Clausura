@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+mod search;
+
 // ---------------------------------------------------------------------------
 // Tool trait
 // ---------------------------------------------------------------------------
@@ -1572,6 +1574,7 @@ pub(crate) fn default_tools_for_range(
         .with_spill_maybe(spill.clone()),
     );
     registry.register(ListFilesTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
+    search::register(&mut registry, &workspace_root, spill.clone());
     registry.register(GrepTool::new(workspace_root).with_spill_maybe(spill));
     registry
 }
@@ -2518,13 +2521,15 @@ mod tests {
         let (_tmp, root) = setup_workspace();
         let registry = default_tools(root, &[], 120, &[], None);
         let defs = registry.list_definitions();
-        assert_eq!(defs.len(), 5);
+        assert_eq!(defs.len(), 7);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"git_diff"));
         assert!(names.contains(&"shell_exec"));
         assert!(names.contains(&"list_files"));
         assert!(names.contains(&"grep"));
+        assert!(names.contains(&"rg"));
+        assert!(names.contains(&"fd"));
     }
 
     #[test]

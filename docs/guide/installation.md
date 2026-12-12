@@ -63,6 +63,8 @@ docker run --rm \
 
 Tag format: `latest` for the most recent release, `v1.2.1` for a specific version.
 
+The runtime image includes the `rg`, `fd`, and `jq` command-line programs. To let the agent read a package name through `shell_exec`, for example, set `task.tool_allowlist` to include `"jq -r .name"` and call the tool with `{"argv":["jq","-r",".name","package.json"]}`. The built-in `rg` and `fd` tools are available with every Clausura installation.
+
 ## Method 4: Build from Source
 
 ```bash
