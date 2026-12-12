@@ -15,7 +15,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1", features = ["full"] }
 thiserror = "1"
 async-trait = "0.1"
-serde_yaml = "0.9"
+yaml_serde = "0.10.7"
 dirs = "5"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rand = "0.8"

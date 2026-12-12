@@ -186,7 +186,7 @@ struct SkillFrontmatter {
 
 fn frontmatter_meta(original: &str) -> SkillFrontmatter {
     match split_frontmatter(original) {
-        Some((fm, _)) => serde_yaml::from_str(&fm).unwrap_or_default(),
+        Some((fm, _)) => yaml_serde::from_str(&fm).unwrap_or_default(),
         None => SkillFrontmatter::default(),
     }
 }

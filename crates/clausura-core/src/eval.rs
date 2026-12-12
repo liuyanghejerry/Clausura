@@ -24,6 +24,7 @@ use crate::eventlog::{EventLog, RunEvent};
 use crate::executor::{execute_task_with_options, ExecutionOptions};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+pub use yaml_serde::Value as YamlValue;
 
 // ---------------------------------------------------------------------------
 // Scenario schema (eval.yaml)
@@ -91,7 +92,7 @@ pub struct GroundTruthRule {
 pub struct EvalVariant {
     pub name: String,
     #[serde(default)]
-    pub config_overrides: serde_yaml::Value,
+    pub config_overrides: YamlValue,
 }
 
 impl EvalScenario {
@@ -100,7 +101,7 @@ impl EvalScenario {
         if self.variants.is_empty() {
             vec![EvalVariant {
                 name: "default".into(),
-                config_overrides: serde_yaml::Value::Null,
+                config_overrides: YamlValue::Null,
             }]
         } else {
             self.variants.clone()
@@ -656,7 +657,7 @@ impl ModelEntry {
 pub fn load_model_matrix(path: &Path) -> Result<ModelMatrix, EvalError> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| EvalError::Config(format!("{}: {e}", path.display())))?;
-    let matrix: ModelMatrix = serde_yaml::from_str(&content)
+    let matrix: ModelMatrix = yaml_serde::from_str(&content)
         .map_err(|e| EvalError::Config(format!("{}: {e}", path.display())))?;
     if matrix.models.is_empty() {
         return Err(EvalError::Config(format!(
@@ -907,16 +908,16 @@ pub enum EvalError {
 pub fn load_eval_config(path: &Path) -> Result<(EvalConfig, PathBuf), EvalError> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| EvalError::Config(format!("{}: {e}", path.display())))?;
-    let config: EvalConfig = serde_yaml::from_str(&content)
+    let config: EvalConfig = yaml_serde::from_str(&content)
         .map_err(|e| EvalError::Config(format!("{}: {e}", path.display())))?;
     let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     Ok((config, base))
 }
 
 /// Deep-merge `over` into `base` (mappings merge recursively, scalars replace).
-pub fn deep_merge(base: &mut serde_yaml::Value, over: serde_yaml::Value) {
+pub fn deep_merge(base: &mut YamlValue, over: YamlValue) {
     match (base, over) {
-        (serde_yaml::Value::Mapping(b), serde_yaml::Value::Mapping(o)) => {
+        (YamlValue::Mapping(b), YamlValue::Mapping(o)) => {
             for (k, v) in o {
                 match b.get_mut(&k) {
                     Some(bv) => deep_merge(bv, v),
@@ -1131,7 +1132,7 @@ async fn run_once(
     // Materialize the merged config inside the copy. A null override (the
     // default when a variant declares no config_overrides) is a no-op.
     let cfg_src = ws_src.join(&scenario.config);
-    let mut merged: serde_yaml::Value = serde_yaml::from_str(
+    let mut merged: YamlValue = yaml_serde::from_str(
         &std::fs::read_to_string(&cfg_src)
             .map_err(|e| EvalError::Config(format!("{}: {e}", cfg_src.display())))?,
     )
@@ -1142,7 +1143,7 @@ async fn run_once(
     let merged_path = temp.path().join("merged-config.yaml");
     std::fs::write(
         &merged_path,
-        serde_yaml::to_string(&merged).map_err(|e| EvalError::Config(e.to_string()))?,
+        yaml_serde::to_string(&merged).map_err(|e| EvalError::Config(e.to_string()))?,
     )?;
 
     let sarif_path = run_dir.join("output.sarif");
@@ -1225,12 +1226,11 @@ mod tests {
 
     #[test]
     fn test_deep_merge_recursive() {
-        let mut base: serde_yaml::Value =
-            serde_yaml::from_str("task:\n  auto_compact: false\n  token_budget: 8000\n").unwrap();
-        let over: serde_yaml::Value =
-            serde_yaml::from_str("task:\n  auto_compact: true\n").unwrap();
+        let mut base: YamlValue =
+            yaml_serde::from_str("task:\n  auto_compact: false\n  token_budget: 8000\n").unwrap();
+        let over: YamlValue = yaml_serde::from_str("task:\n  auto_compact: true\n").unwrap();
         deep_merge(&mut base, over);
-        let rendered = serde_yaml::to_string(&base).unwrap();
+        let rendered = yaml_serde::to_string(&base).unwrap();
         assert!(rendered.contains("auto_compact: true"));
         assert!(
             rendered.contains("token_budget: 8000"),
@@ -1240,11 +1240,40 @@ mod tests {
 
     #[test]
     fn test_deep_merge_scalar_replacement() {
-        let mut base: serde_yaml::Value = serde_yaml::from_str("a: 1\nb: x\n").unwrap();
-        let over: serde_yaml::Value = serde_yaml::from_str("a: 2\n").unwrap();
+        let mut base: YamlValue = yaml_serde::from_str("a: 1\nb: x\n").unwrap();
+        let over: YamlValue = yaml_serde::from_str("a: 2\n").unwrap();
         deep_merge(&mut base, over);
-        assert_eq!(base["a"], serde_yaml::Value::Number(2.into()));
-        assert_eq!(base["b"], serde_yaml::Value::String("x".into()));
+        assert_eq!(base["a"], YamlValue::Number(2.into()));
+        assert_eq!(base["b"], YamlValue::String("x".into()));
+    }
+
+    #[test]
+    fn test_eval_override_preserves_yaml_strings_and_aliases() {
+        let variant: EvalVariant = yaml_serde::from_str(
+            r#"
+name: custom-prompt
+config_overrides:
+  task:
+    name: "true"
+    prompt_template: &prompt |-
+      Review each file.
+      Report the findings.
+    description: *prompt
+"#,
+        )
+        .unwrap();
+        let mut base = yaml_serde::from_str("task: {token_budget: 8000}").unwrap();
+        deep_merge(&mut base, variant.config_overrides);
+        let rendered = yaml_serde::to_string(&base).unwrap();
+        let merged: YamlValue = yaml_serde::from_str(&rendered).unwrap();
+        let task = &merged["task"];
+        assert_eq!(task["name"].as_str(), Some("true"));
+        assert_eq!(
+            task["prompt_template"].as_str(),
+            Some("Review each file.\nReport the findings.")
+        );
+        assert_eq!(task["description"], task["prompt_template"]);
+        assert_eq!(task["token_budget"].as_u64(), Some(8000));
     }
 
     #[test]
@@ -1426,7 +1455,7 @@ scenarios:
       - rule_id: sql-injection
         min_findings: 1
 "#;
-        let config: EvalConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: EvalConfig = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(config.scenarios.len(), 1);
         let s = &config.scenarios[0];
         assert_eq!(s.runs, 3, "default runs = 3");
@@ -1515,13 +1544,13 @@ scenarios:
             for v in s.effective_variants() {
                 if !v.config_overrides.is_null() {
                     // Merged overrides must still parse as a full config.
-                    let mut merged: serde_yaml::Value = serde_yaml::from_str(
+                    let mut merged: YamlValue = yaml_serde::from_str(
                         &std::fs::read_to_string(&cfg_path).expect("scenario config readable"),
                     )
                     .expect("scenario config is YAML");
                     deep_merge(&mut merged, v.config_overrides.clone());
                     let tmp = tempfile::NamedTempFile::new().unwrap();
-                    std::fs::write(tmp.path(), serde_yaml::to_string(&merged).unwrap()).unwrap();
+                    std::fs::write(tmp.path(), yaml_serde::to_string(&merged).unwrap()).unwrap();
                     Config::load(
                         Some(tmp.path()),
                         None,
@@ -1616,7 +1645,7 @@ models:
   - model: anthropic/claude-haiku-5.5
     api_key_env: ANTHROPIC_KEY
 "#;
-        let matrix: ModelMatrix = serde_yaml::from_str(yaml).unwrap();
+        let matrix: ModelMatrix = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(matrix.models.len(), 2);
         assert_eq!(
             matrix.models[0].effective_vendor(&matrix),
