@@ -27,14 +27,19 @@ COPY crates/ ./crates/
 
 RUN cargo build --release --package clausura-cli
 
-# Stage 4: Runtime
+# Stage 4: Build the upstream fd release for the image's native architecture
+FROM chef AS fd
+RUN cargo install --locked --version 10.5.2 --root /opt/fd fd-find
+
+# Stage 5: Runtime
 FROM alpine:latest
 
-RUN apk add --no-cache ca-certificates git
+RUN apk add --no-cache ca-certificates git ripgrep jq
 
 LABEL org.opencontainers.image.source="https://github.com/liuyanghejerry/Clausura"
 
 COPY --from=build /app/target/release/clausura /usr/local/bin/clausura
+COPY --from=fd /opt/fd/bin/fd /usr/local/bin/fd
 
 WORKDIR /workspace
 

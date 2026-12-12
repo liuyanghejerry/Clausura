@@ -731,7 +731,7 @@ fn build_system_prompt(contract: &TaskContract, has_report_finding: bool) -> Str
 fn is_readonly_tool(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "list_files" | "grep" | "git_diff" | "read_skill"
+        "read_file" | "list_files" | "grep" | "rg" | "fd" | "git_diff" | "read_skill"
     )
 }
 

@@ -25,6 +25,11 @@ tracing = { version = "0.1", features = ["attributes"] }
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt", "time"] }
 tracing-appender = "0.2"
 regex-lite = "0.1"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+walkdir = "2"
 tempfile = "3"
 
 [dev-dependencies]
