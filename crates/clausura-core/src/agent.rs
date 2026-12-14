@@ -312,10 +312,7 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
 
         match response.finish_reason {
             FinishReason::Stop => {
-                messages.push(Message::new(
-                    Role::Assistant,
-                    response.message.content.clone(),
-                ));
+                messages.push(response.message.clone());
 
                 // Strict parse by default; proceed_with_caution uses lenient
                 // extraction. Otherwise ask for a JSON-only reply with the
@@ -410,6 +407,7 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
                         // tool calls; discarding it loses interim findings
                         // before they can reach the final answer.
                         content: response.message.content.clone(),
+                        reasoning_content: response.message.reasoning_content.clone(),
                         tool_call_id: None,
                         tool_calls: Some(tool_calls.clone()),
                     });
@@ -2772,6 +2770,7 @@ mod tests {
             Message {
                 role: Role::Assistant,
                 content: String::new(),
+                reasoning_content: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![ToolCall {
                     id: "call_1".into(),

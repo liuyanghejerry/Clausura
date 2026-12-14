@@ -103,6 +103,11 @@ impl<'a> ContextManager<'a> {
                 } else {
                     self.provider.count_tokens(&m.content)
                 };
+                if let Some(reasoning) = &m.reasoning_content {
+                    if !reasoning.is_empty() {
+                        total += self.provider.count_tokens(reasoning);
+                    }
+                }
                 if let Some(tcid) = &m.tool_call_id {
                     total += self.provider.count_tokens(tcid);
                 }
@@ -487,6 +492,7 @@ mod tests {
         let msgs = vec![Message {
             role: Role::Assistant,
             content: String::new(),
+            reasoning_content: None,
             tool_call_id: None,
             tool_calls: Some(vec![crate::types::ToolCall {
                 id: "call_1".into(),
@@ -534,5 +540,15 @@ mod tests {
             msgs[5].content, recent_big,
             "most recent tool-result batch must remain untouched"
         );
+    }
+
+    #[test]
+    fn test_reasoning_content_counts_toward_context_budget() {
+        let provider = MockProvider::new("test");
+        let temp = TempDir::new().unwrap();
+        let manager = ContextManager::new(&provider, 100, temp.path().to_path_buf());
+        let mut message = Message::new(Role::Assistant, "");
+        message.reasoning_content = Some("state ".repeat(200));
+        assert!(manager.should_truncate(&[message]));
     }
 }

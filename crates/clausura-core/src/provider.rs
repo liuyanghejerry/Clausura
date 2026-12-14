@@ -349,6 +349,9 @@ pub(crate) fn serialize_messages_openai(messages: &[Message]) -> Vec<serde_json:
                 "role": serde_json::to_value(&m.role).unwrap_or_default(),
             });
             if m.role == Role::Assistant {
+                if let Some(ref reasoning) = m.reasoning_content {
+                    obj["reasoning_content"] = serde_json::json!(reasoning);
+                }
                 if let Some(ref tc_vec) = m.tool_calls {
                     obj["content"] = if m.content.is_empty() {
                         serde_json::Value::Null
@@ -545,8 +548,14 @@ impl OpenAICompatibleProvider {
             })
             .unwrap_or_default();
 
+        let mut parsed_message = Message::new(role, content);
+        parsed_message.reasoning_content = message
+            .get("reasoning_content")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+
         Ok(ChatResponse {
-            message: Message::new(role, content),
+            message: parsed_message,
             usage,
             finish_reason,
             tool_calls,
@@ -1716,6 +1725,7 @@ pub mod tests {
             Message {
                 role: Role::Assistant,
                 content: "Checking both files".into(),
+                reasoning_content: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![
                     ToolCall {
@@ -1793,6 +1803,7 @@ pub mod tests {
             Message {
                 role: Role::Assistant,
                 content: "Checking the file".into(),
+                reasoning_content: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![ToolCall {
                     id: "toolu_a".into(),
@@ -1926,6 +1937,7 @@ pub mod tests {
             Message {
                 role: Role::Assistant,
                 content: String::new(),
+                reasoning_content: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![ToolCall {
                     id: "toolu_1".into(),
@@ -1977,6 +1989,7 @@ pub mod tests {
             Message {
                 role: Role::Assistant,
                 content: "Inspecting suspicious SQL query".into(),
+                reasoning_content: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![ToolCall {
                     id: "call_1".into(),
@@ -1987,6 +2000,7 @@ pub mod tests {
             Message {
                 role: Role::Assistant,
                 content: String::new(),
+                reasoning_content: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![ToolCall {
                     id: "call_2".into(),
@@ -2066,5 +2080,32 @@ pub mod tests {
         );
         assert!(without_tools.get("tools").is_none());
         assert!(without_tools.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn test_reasoning_content_round_trip_with_tool_calls() {
+        let mut response = OpenAICompatibleProvider::parse_response(serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Checking the selected file.",
+                    "reasoning_content": "Synthetic provider state for the next tool turn.",
+                    "tool_calls": [{
+                        "id": "read-1", "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"fixture.ts\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+        .unwrap();
+        response.message.tool_calls = response.tool_calls;
+        let messages = serialize_messages_openai(&[response.message]);
+        assert_eq!(
+            messages[0]["reasoning_content"],
+            "Synthetic provider state for the next tool turn."
+        );
+        assert_eq!(messages[0]["content"], "Checking the selected file.");
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "read-1");
     }
 }

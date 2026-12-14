@@ -124,7 +124,7 @@ impl SarifFormatter {
                 "text": finding.message
             },
             "partialFingerprints": {
-                "primaryLocationLineHash": crate::suppression::finding_fingerprint(finding)
+                "clausura/findingFingerprint/v1": crate::suppression::finding_fingerprint(finding)
             }
         });
 
@@ -345,7 +345,7 @@ mod tests {
                 .is_none(),
             "startLine=0 must be omitted to satisfy SARIF v2.1.0 schema"
         );
-        assert!(r0["partialFingerprints"]["primaryLocationLineHash"]
+        assert!(r0["partialFingerprints"]["clausura/findingFingerprint/v1"]
             .as_str()
             .is_some_and(|s| !s.is_empty()));
 

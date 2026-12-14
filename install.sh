@@ -66,9 +66,9 @@ download_binary() {
         local url="$BASE_URL/$cand"
         info "Downloading $APP_NAME $APP_VERSION for ${ARCH}-${target}..."
         if command -v curl &>/dev/null; then
-            http_code=$(curl -sSL -w "%{http_code}" -o "$tmp_dir/${APP_NAME}.tar.gz" "$url" || echo "000")
+            http_code=$(curl -sSL -w "%{http_code}" -o "$tmp_dir/$cand" "$url" || echo "000")
         elif command -v wget &>/dev/null; then
-            http_code=$(wget -q --server-response "$url" -O "$tmp_dir/${APP_NAME}.tar.gz" 2>&1 | \
+            http_code=$(wget -q --server-response "$url" -O "$tmp_dir/$cand" 2>&1 | \
                 awk '/HTTP\// {print $2}' | tail -1)
             if [ -z "$http_code" ]; then
                 http_code="000"
@@ -113,7 +113,7 @@ download_binary() {
     fi
     info "Checksum verified."
 
-    tar xzf "$tmp_dir/${APP_NAME}.tar.gz" -C "$tmp_dir"
+    tar xzf "$tmp_dir/$tarball_name" -C "$tmp_dir"
     cp "$tmp_dir/${APP_NAME}" "$INSTALL_DIR/"
     chmod +x "$INSTALL_DIR/$APP_NAME"
     return 0
