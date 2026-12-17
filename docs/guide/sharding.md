@@ -79,7 +79,7 @@ task:
       max_callers_per_symbol: 5
     contract_summary:          # Pass-1 cross-shard factual contract deltas
       enabled: true            # runs automatically when shards >= 2 (fail-open)
-      # model: gpt-5-mini      # optional lighter model for Pass-1
+      # model: gpt-5.4-mini    # optional lighter model for Pass-1
       timeout_secs: 60
     cache_dir: .clausura-cache/shards  # or --shard-cache-dir / CLAUSURA_SHARD_CACHE_DIR
     per_shard:                 # budget overrides for each shard run
@@ -108,6 +108,12 @@ The longest used 41,746. If a response ends with `length`, compare its output
 usage with the configured limit and check the remaining model context.
 `token_budget` controls conversation compaction and `max_total_tokens` caps
 cumulative usage across a shard's turns.
+
+For [USD budgets](configuration.md#usd-budgets), `task.max_cost_usd` and
+`task.sharding.max_total_cost_usd` both apply across workers. A shard whose
+prompt is too expensive can be bisected while it has credit. Its children
+share the original `per_shard.max_cost_usd` allowance. Exhausted shards
+skip further paid requests. See [the example](../../examples/usd-budget.yaml).
 
 Use `clausura run --dry-run` to see the planned shard count for your PR
 before spending tokens. `--dry-run` also warns when a *non-sharded* task
@@ -142,6 +148,9 @@ separate:
 | Gate violation with an incomplete shard (`bisect`/`pass`) | 1 | `status: incomplete`, `reason: shard_incomplete` |
 | Some shard never completed, no gate violation | 2 | `status: incomplete`, `reason: shard_incomplete` |
 | Any incomplete shard under `on_shard_incomplete: fail` | 2 | `status: incomplete`, `reason: shard_incomplete` |
+
+When a USD budget stops a review, the summary gives the more specific
+`cost_cap` or `cost_unknown` reason. The same exit rules apply.
 
 A gate violation never hides incomplete status. Strict `fail` also takes
 precedence over the gate's exit code, and all outcomes write SARIF and the

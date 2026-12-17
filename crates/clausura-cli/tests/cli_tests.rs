@@ -125,3 +125,60 @@ fn test_init_scaffolds_rust_project_and_validates() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn pricing_lists_the_offline_snapshot_and_notice() {
+    for (args, required) in [
+        (vec!["pricing"], "openrouter"),
+        (vec!["pricing", "--vendor", "openai"], "gpt-5.4-mini"),
+        (
+            vec!["pricing", "--license"],
+            "Copyright (c) 2025 models.dev",
+        ),
+    ] {
+        Command::cargo_bin("clausura")
+            .unwrap()
+            .args(args)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(required));
+    }
+}
+
+#[test]
+fn pricing_dry_run_uses_the_effective_endpoint_and_model_without_a_key() {
+    let run = || {
+        let mut cmd = Command::cargo_bin("clausura").unwrap();
+        cmd.env_clear().args([
+            "run",
+            "--config",
+            "../../examples/usd-budget.yaml",
+            "--dry-run",
+        ]);
+        cmd
+    };
+    run()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Run budget: $0.5"))
+        .stderr(predicate::str::contains("gpt-5.4-mini"))
+        .stderr(predicate::str::contains("Models.dev"));
+    run()
+        .env("CLAUSURA_MAX_COST_USD", "0.25")
+        .env("CLAUSURA_MODEL", "deepseek-flash")
+        .env("CLAUSURA_VENDOR", "deepseek")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Run budget: $0.25"))
+        .stderr(predicate::str::contains("Review deepseek-flash"));
+    run()
+        .env("CLAUSURA_BASE_URL", "https://gateway.example/v1")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("task.pricing"));
+    run()
+        .args(["--vendor", "openrouter", "--model", "openai/gpt-5.4-mini"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("usage.cost"));
+}

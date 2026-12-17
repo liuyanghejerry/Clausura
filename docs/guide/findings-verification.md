@@ -189,8 +189,9 @@ the config.
 - Jev pricing is input-only (~$0.042 / 1M tokens, output free) — a finding is
   a few hundred input tokens, so verification typically costs **fractions of
   a cent per run** and adds roughly a second to wall-clock time.
-- Verification does not consume the task's `token_budget` or
-  `max_total_tokens`; those only govern the review LLM.
+- `token_budget` and `max_total_tokens` govern the review loop. An LLM
+  verifier draws from the [run-wide USD budget](configuration.md#usd-budgets).
+  The separate Jev service is outside that budget.
 
 ## Troubleshooting
 

@@ -22,7 +22,7 @@ Clausura occupies the other side of the same problem and is deliberately *not* a
 |---|---|---|
 | Success semantics | last turn ended cleanly | gating rules evaluated over structured findings |
 | Verdict | none (bare text output) | exit code 0/1/2/3 + SARIF v2.1.0 |
-| Run bounds | unbounded (waits for quiescence) | `max_iterations`, `timeout_secs`, `token_budget`, `max_total_tokens` |
+| Run bounds | unbounded (waits for quiescence) | `max_iterations`, `timeout_secs`, `token_budget`, `max_total_tokens`, `max_cost_usd` |
 | Incomplete run | silent partial result | fail-closed by default (`on_incomplete: fail`) |
 | Extensibility | plugin framework (everything swappable) | skills + MCP tools + preflight checks; static single binary |
 | Deployment | runtime + plugins to install | one static binary, zero runtime dependencies |
@@ -377,6 +377,31 @@ open-ended analysis; verification only audits its output.
 
 → Full guide: [`docs/guide/findings-verification.md`](docs/guide/findings-verification.md)
 
+### USD budgets
+
+Add `max_cost_usd: 0.50` to a task to share a 50-cent budget across the
+review, all shards and LLM verification. To apply the same limit to an
+existing configuration, use `CLAUSURA_MAX_COST_USD=0.50 clausura run`.
+
+```yaml
+task:
+  name: review
+  vendor: openai
+  model: gpt-5.4-mini
+  max_cost_usd: 0.50
+```
+
+Clausura matches the API endpoint and exact model ID against a bundled
+[Models.dev](https://models.dev/) price snapshot. `clausura pricing` lists
+supported providers, `clausura pricing --vendor openai` lists model rates,
+and `clausura run --dry-run` shows the selected prices without calling a model.
+Private gateways and negotiated rates can use `task.pricing` overrides.
+
+See the [example configuration](examples/usd-budget.yaml) and
+[accounting rules](docs/guide/configuration.md#usd-budgets).
+Use `--summary report.json` to record `cost_usd` and any incomplete reason.
+Use provider-side limits for a hard billing ceiling.
+
 ### Environment variables
 
 | Variable                | Overrides            |
@@ -389,6 +414,7 @@ open-ended analysis; verification only audits its output.
 | `CLAUSURA_ON_INCOMPLETE` | `task.on_incomplete` |
 | `CLAUSURA_TOKEN_BUDGET` | `task.token_budget`  |
 | `CLAUSURA_MAX_TOTAL_TOKENS` | `task.max_total_tokens` |
+| `CLAUSURA_MAX_COST_USD` | `task.max_cost_usd` |
 | `CLAUSURA_MAX_OUTPUT_TOKENS` | `task.max_output_tokens` |
 | `CLAUSURA_TEMPERATURE`  | `task.temperature`   |
 | `CLAUSURA_PROMPT_CACHING` | `task.prompt_caching` |
@@ -680,7 +706,7 @@ On successful completion (exit code 0), archive files are automatically cleaned 
 
 If the agent loop ends without a clean stop — the context could not be truncated further, the model hit a length limit, the `max_total_tokens` cap was reached, `max_iterations` was exhausted, or the final answer never parsed as findings JSON — the extracted findings may be partial. By default (`on_incomplete: fail`) Clausura fails closed: the run exits with code 2 and a clear error message, so an incomplete review can never silently pass a `max_findings: 0` gate. With `on_incomplete: pass`, the previous behavior is kept (gating rules evaluate the partial findings), but a warning is logged and the SARIF output is annotated with `"properties": {"incomplete": true}` on the run.
 
-Every incomplete run carries a **reason code** (`context_limit`, `iteration_limit`, `token_cap`, `length`, `timeout`, `malformed_json`) in the error message, the SARIF `invocations[0].properties.incompleteReason`, and — with `--summary <path>` — a standalone machine-readable summary JSON. A final answer that stays unparseable after the schema-retry budget no longer discards the run: findings persisted to the ledger mid-run are merged back and the run is reported `incomplete_reason=malformed_json`; the raw answer is preserved in the run event log as `findings_parse_failed` events (error class + 2 KB preview). Recovery can also extract findings after an iteration, context or length limit, but it never clears that original incomplete reason or proves that the requested sweep finished.
+Every incomplete run carries a **reason code** (`context_limit`, `iteration_limit`, `token_cap`, `cost_cap`, `cost_unknown`, `length`, `timeout`, `malformed_json`) in the error message, the SARIF `invocations[0].properties.incompleteReason`, and — with `--summary <path>` — a standalone machine-readable summary JSON. A final answer that stays unparseable after the schema-retry budget no longer discards the run: findings persisted to the ledger mid-run are merged back and the run is reported `incomplete_reason=malformed_json`; the raw answer is preserved in the run event log as `findings_parse_failed` events (error class + 2 KB preview). Recovery can also extract findings after an iteration, context or length limit, but it never clears that original incomplete reason or proves that the requested sweep finished.
 
 ### Sharded audits for large PRs
 

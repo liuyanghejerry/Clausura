@@ -23,6 +23,11 @@ vendor:
 ```
 
 The shorthand maps to built-in presets. The object form gives you full control.
+The public Chat Completions presets include `openai`, `deepseek`, `groq`,
+`openrouter`, `google`, `mistral`, `moonshotai`, `xai` and `zai`.
+Use `anthropic` for the native Messages API.
+Run `clausura pricing --vendor openrouter` to see exact priced model IDs.
+Some IDs remain listed after deprecation, so check provider availability.
 
 ## Provider Presets
 
@@ -261,6 +266,9 @@ Clausura retries failed LLM requests with exponential backoff:
 - Maximum 3 retry attempts per request
 
 ## Token Budget vs. Cumulative Token Cap
+
+For limits in dollars, configure [USD budgets](configuration.md#usd-budgets).
+Use `task.pricing` for custom endpoints or negotiated prices.
 
 Two separate limits control token usage:
 

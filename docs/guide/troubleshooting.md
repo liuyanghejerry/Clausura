@@ -62,6 +62,8 @@ SARIF output (`invocations[0].properties.incompleteReason`), and — with
 | `context_limit` | Conversation couldn't be truncated further under `token_budget` | Shrink the input, or shard the audit |
 | `iteration_limit` | `max_iterations` exhausted without a final answer | More focused task; check for tool loops |
 | `token_cap` | Cumulative `max_total_tokens` reached | Split the work; shard the audit |
+| `cost_cap` | An LLM request could not fit the remaining USD budget or a response exceeded it | Check `cost_usd`, the [configured rates](configuration.md#usd-budgets) and the shard size |
+| `cost_unknown` | A request may have been billed without reliable usage or cost | Check the provider log before retrying. Require both token counters and, for automatic OpenRouter pricing, `usage.cost`. Set a manual price for BYOK. |
 | `length` | Model stopped at its own output length limit | Smaller task scope |
 | `timeout` | `timeout_secs` exceeded | Raise it or narrow scope |
 | `malformed_json` | Final answer never parsed as findings JSON | Check `findings_parse_failed` events in the run log; keep prompt explicit about JSON-only replies |
