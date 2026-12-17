@@ -1,6 +1,7 @@
-use crate::agent::{run_agent_loop, AgentConfig};
+use crate::agent::{run_agent_with_budget, AgentConfig};
 use crate::checkpoint::CheckpointStore;
 use crate::config::Config;
+use crate::cost::Budget;
 use crate::eventlog::{EventLog, RunEvent};
 use crate::provider::{create_provider_with_options, ProviderOptions, UsageCounter};
 use crate::rules::RuleEngine;
@@ -27,6 +28,7 @@ pub struct ExecutionOptions {
 /// scheduler and acknowledged usage alive until its final reports are written.
 #[derive(Default)]
 struct RunProgress {
+    budget: Option<Budget>,
     usage: UsageCounter,
     shards: Option<ShardProgress>,
 }
@@ -72,6 +74,7 @@ pub async fn execute_task_with_options(
             shards.in_flight.shutdown().await;
         }
         report.token_usage = progress.usage.snapshot();
+        report.cost_usd = progress.budget.as_ref().map(Budget::spent);
         write_error_outputs(config, &report, progress.shards);
     }
     if let Some(md_path) = &config.markdown {
@@ -116,6 +119,7 @@ fn write_error_outputs(config: &Config, report: &ExecutionReport, shards: Option
             &report.findings,
             report.exit_code,
             &report.token_usage,
+            report.cost_usd,
             report.duration_ms,
             &shards.records,
             report.verification.as_ref(),
@@ -129,6 +133,7 @@ fn write_error_outputs(config: &Config, report: &ExecutionReport, shards: Option
             &report.findings,
             report.exit_code,
             &report.token_usage,
+            report.cost_usd,
             report.duration_ms,
             report.verification.as_ref(),
         );
@@ -145,6 +150,7 @@ fn execution_error(
         task_id: config.task.id.clone(),
         exit_code: 2,
         findings: vec![],
+        cost_usd: None,
         token_usage: Usage::default(),
         duration_ms: start.elapsed().as_millis() as u64,
         snapshot_id: None,
@@ -161,10 +167,14 @@ async fn execute_task_inner(
     options: ExecutionOptions,
     progress: &mut RunProgress,
 ) -> ExecutionReport {
+    progress.budget = match Budget::new(&config.task) {
+        Ok(budget) => budget,
+        Err(message) => return execution_error(config, Instant::now(), message, None),
+    };
     let review_range = config.review_range.as_ref();
     if let Some(sharding) = &config.task.sharding {
         if sharding.mode == ShardingMode::Off {
-            return execute_single_task(config, options, review_range, &progress.usage).await;
+            return execute_single_task(config, options, review_range, progress).await;
         }
         progress.shards = Some(ShardProgress::default());
         let plan = match collect_shard_plan_full(
@@ -196,13 +206,8 @@ async fn execute_task_inner(
                     "sharding.mode=auto: PR below threshold, using fast single-task review"
                 );
                 progress.shards = None;
-                return execute_single_task(
-                    config,
-                    options,
-                    Some(&plan.review_range),
-                    &progress.usage,
-                )
-                .await;
+                return execute_single_task(config, options, Some(&plan.review_range), progress)
+                    .await;
             }
             tracing::info!(
                 files = plan.kept_diffs.len(),
@@ -251,7 +256,7 @@ async fn execute_task_inner(
         }
     }
 
-    execute_single_task(config, options, review_range, &progress.usage).await
+    execute_single_task(config, options, review_range, progress).await
 }
 
 /// Guidance prepended to the user prompt for every shard review. Keeps the
@@ -653,6 +658,7 @@ struct ShardJob {
     shard_no: usize,
     splits_used: u32,
     rate_retries: u32,
+    budget: Option<Budget>,
     usage: UsageCounter,
 }
 
@@ -735,6 +741,7 @@ async fn execute_sharded_task_with_plan(
     let workspace = config.workspace.clone();
 
     let run_usage = &progress.usage;
+    let budget = progress.budget.as_ref();
     let ShardProgress {
         queue,
         in_flight,
@@ -774,6 +781,7 @@ async fn execute_sharded_task_with_plan(
                     task_id,
                     exit_code: 2,
                     findings: vec![],
+                    cost_usd: None,
                     token_usage: Usage::default(),
                     duration_ms: start.elapsed().as_millis() as u64,
                     snapshot_id: None,
@@ -834,11 +842,12 @@ async fn execute_sharded_task_with_plan(
                 review_provider.clone()
             };
 
-        let (deltas, _) = crate::contract_delta::extract_contract_deltas(
+        let (deltas, _) = crate::contract_delta::extract_with_budget(
             pass1_provider,
             &shards,
             sharding.concurrency.max(1),
             sharding.contract_summary.timeout_secs,
+            budget,
         )
         .await;
         crate::contract_delta::format_contract_deltas(&deltas)
@@ -873,9 +882,10 @@ async fn execute_sharded_task_with_plan(
 
     // Pre-compute 1-hop blast radius and risk tier for each shard, then
     // prioritize Tier-A -> Tier-B -> Tier-C.
-    let mut prepared_shards: Vec<(ShardTier, crate::shard::Shard, Option<String>)> = shards
+    let mut prepared_shards: Vec<_> = shards
         .into_iter()
-        .map(|shard| {
+        .enumerate()
+        .map(|(index, shard)| {
             let impacts = crate::blast_radius::find_unchanged_callers(
                 &workspace,
                 &shard.files,
@@ -884,10 +894,10 @@ async fn execute_sharded_task_with_plan(
             );
             let impact_text = crate::blast_radius::format_impact_radius(&impacts);
             let tier = classify_shard_tier(&shard, &risk_hits, impact_text.is_some());
-            (tier, shard, impact_text)
+            (tier, shard, impact_text, budget.map(|b| b.shard(index)))
         })
         .collect();
-    prepared_shards.sort_by_key(|(tier, _, _)| *tier);
+    prepared_shards.sort_by_key(|(tier, ..)| *tier);
 
     let effective_cache_dir: Option<std::path::PathBuf> = sharding
         .cache_dir
@@ -906,7 +916,8 @@ async fn execute_sharded_task_with_plan(
     *queue = prepared_shards
         .into_iter()
         .enumerate()
-        .map(|(index, (tier, shard, impact_text))| ShardJob {
+        .map(|(index, (tier, shard, impact_text, budget))| ShardJob {
+            budget,
             shard,
             tier,
             impact_text,
@@ -920,6 +931,7 @@ async fn execute_sharded_task_with_plan(
     let mut all_findings: Vec<Finding> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut incomplete_shards = 0usize;
+    let mut budget_reason = None;
     let mut strict_incomplete = false;
 
     let max_concurrency = sharding.concurrency.max(1);
@@ -983,6 +995,17 @@ async fn execute_sharded_task_with_plan(
                 }
             }
 
+            if let Some(reason) = job.budget.as_ref().and_then(Budget::exhausted) {
+                budget_reason = Some(reason);
+                incomplete_shards += 1;
+                errors.push(format!(
+                    "shard {shard_no} not started ({})",
+                    reason.as_str()
+                ));
+                shard_records.push(job.skipped(reason.as_str()));
+                continue;
+            }
+
             dispatch_seq += 1;
             let shard_task_id = format!("{}-shard-{}-{}", task_id, shard_no, dispatch_seq);
             let mut contract = config.task.clone();
@@ -1029,6 +1052,7 @@ async fn execute_sharded_task_with_plan(
             initial_messages.push(Message::new(Role::User, shard_body));
 
             let provider = job.usage.track(review_provider.clone());
+            let shard_budget = job.budget.clone();
             let mcp_manager = mcp_manager.clone();
             let workspace = workspace.clone();
             let worker_range = review_range.clone();
@@ -1085,7 +1109,7 @@ async fn execute_sharded_task_with_plan(
                     event_log: Some(&event_log),
                 };
 
-                run_agent_loop(agent_config).await
+                run_agent_with_budget(agent_config, shard_budget.as_ref()).await
             });
             active.insert(worker.id(), (job, cache_key, shard_task_id));
         }
@@ -1211,7 +1235,10 @@ async fn execute_sharded_task_with_plan(
                         | IncompleteReason::Length
                         | IncompleteReason::Timeout
                 );
-                if bisectable
+                let can_split = bisectable
+                    || (reason == IncompleteReason::CostCap
+                        && job.budget.as_ref().and_then(Budget::exhausted).is_none());
+                if can_split
                     && sharding.on_shard_incomplete == ShardIncompletePolicy::Bisect
                     && job.splits_used < sharding.max_splits
                 {
@@ -1237,6 +1264,8 @@ async fn execute_sharded_task_with_plan(
                                 tier,
                                 impact_text,
                                 shard_no,
+                                // Splitting must not reset the original shard's USD allowance.
+                                budget: job.budget.as_ref().map(Budget::retry),
                                 splits_used: job.splits_used + 1,
                                 rate_retries: 0,
                                 usage: UsageCounter::default(),
@@ -1244,6 +1273,12 @@ async fn execute_sharded_task_with_plan(
                         }
                         continue;
                     }
+                }
+                if matches!(
+                    reason,
+                    IncompleteReason::CostCap | IncompleteReason::CostUnknown
+                ) {
+                    budget_reason = Some(reason);
                 }
                 errors.push(format!(
                     "shard {shard_no} ({}) incomplete: incomplete_reason={}",
@@ -1259,11 +1294,12 @@ async fn execute_sharded_task_with_plan(
     shard_records.sort_by_key(|r| r.shard);
 
     let all_findings = dedup_findings(all_findings);
-    let (verified_agent_findings, verification) = crate::jev::verify_findings_with_context(
+    let (verified_agent_findings, verification) = crate::jev::verify_with_budget(
         &config.task.verify,
         all_findings,
         Some(&workspace),
         Some(provider),
+        budget.map(|b| (run_usage, b)),
     )
     .await;
     let all_findings = [preflight_findings, verified_agent_findings].concat();
@@ -1277,23 +1313,25 @@ async fn execute_sharded_task_with_plan(
     // A gate violation may determine the exit code for bisect/pass policies,
     // but it must never make an incomplete audit look complete. Strict
     // `on_shard_incomplete=fail` always returns the infrastructure error.
-    let status = if incomplete_shards > 0 {
+    let budget_reason = budget.and_then(Budget::stopped).or(budget_reason);
+    let incomplete = incomplete_shards > 0 || budget_reason.is_some();
+    let status = if incomplete {
         RunStatus::Incomplete
     } else {
         RunStatus::Complete
     };
-    let incomplete_reason = (incomplete_shards > 0).then_some(IncompleteReason::ShardIncomplete);
+    let incomplete_reason =
+        budget_reason.or_else(|| incomplete.then_some(IncompleteReason::ShardIncomplete));
     let reason_code = incomplete_reason.map(|r| r.as_str());
-    let exit_code =
-        if incomplete_shards > 0 && sharding.on_shard_incomplete == ShardIncompletePolicy::Fail {
-            2
-        } else if gate_result.exit_code != 0 {
-            gate_result.exit_code
-        } else if incomplete_shards > 0 {
-            2
-        } else {
-            0
-        };
+    let exit_code = if incomplete && sharding.on_shard_incomplete == ShardIncompletePolicy::Fail {
+        2
+    } else if gate_result.exit_code != 0 {
+        gate_result.exit_code
+    } else if incomplete {
+        2
+    } else {
+        0
+    };
 
     if exit_code == 0 && !options.preserve_archives {
         clear_shard_checkpoint(&workspace, &task_id);
@@ -1319,6 +1357,7 @@ async fn execute_sharded_task_with_plan(
         &all_findings,
         exit_code,
         &total_usage,
+        budget.map(Budget::spent),
         start.elapsed().as_millis() as u64,
         shard_records,
         verification.as_ref(),
@@ -1337,6 +1376,7 @@ async fn execute_sharded_task_with_plan(
         task_id,
         exit_code,
         findings: all_findings,
+        cost_usd: budget.map(Budget::spent),
         token_usage: total_usage,
         duration_ms: start.elapsed().as_millis() as u64,
         snapshot_id: None,
@@ -1370,11 +1410,12 @@ fn write_sharded_summary(
     findings: &[Finding],
     exit_code: u32,
     usage: &Usage,
+    cost_usd: Option<f64>,
     duration_ms: u64,
     shard_records: &[ShardRecord],
     verification: Option<&crate::types::VerificationSummary>,
 ) {
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "task_id": task_id,
         "status": status,
         "reason": reason,
@@ -1385,6 +1426,9 @@ fn write_sharded_summary(
         "shards": shard_records,
         "verification": verification,
     });
+    if let Some(cost) = cost_usd {
+        summary["cost_usd"] = cost.into();
+    }
     match serde_json::to_string_pretty(&summary)
         .map_err(|e| e.to_string())
         .and_then(|content| std::fs::write(path, content).map_err(|e| e.to_string()))
@@ -1405,8 +1449,12 @@ async fn execute_single_task(
     config: &Config,
     options: ExecutionOptions,
     review_range: Option<&(String, String)>,
-    run_usage: &UsageCounter,
+    progress: &RunProgress,
 ) -> ExecutionReport {
+    let run_usage = &progress.usage;
+    // A small PR under explicit automatic sharding still has one allowance.
+    let single_budget = progress.budget.as_ref().map(|b| b.shard(0));
+    let budget = single_budget.as_ref();
     let start = Instant::now();
     let task_id = config.task.id.clone();
 
@@ -1440,6 +1488,7 @@ async fn execute_single_task(
                     task_id,
                     exit_code: 2,
                     findings: vec![],
+                    cost_usd: None,
                     token_usage: Usage::default(),
                     duration_ms: start.elapsed().as_millis() as u64,
                     snapshot_id: None,
@@ -1530,6 +1579,7 @@ async fn execute_single_task(
                 task_id,
                 exit_code: 2,
                 findings: vec![],
+                cost_usd: None,
                 token_usage: Usage::default(),
                 duration_ms: start.elapsed().as_millis() as u64,
                 snapshot_id: None,
@@ -1618,13 +1668,14 @@ async fn execute_single_task(
         event_log: Some(&event_log),
     };
 
-    let agent_result = match run_agent_loop(agent_config).await {
+    let mut agent_result = match run_agent_with_budget(agent_config, budget).await {
         Ok(result) => result,
         Err(ProviderError::Timeout(msg)) => {
             return ExecutionReport {
                 task_id,
                 exit_code: 2,
                 findings: vec![],
+                cost_usd: None,
                 token_usage: Usage::default(),
                 duration_ms: start.elapsed().as_millis() as u64,
                 snapshot_id: None,
@@ -1640,6 +1691,7 @@ async fn execute_single_task(
                 task_id,
                 exit_code: 2,
                 findings: vec![],
+                cost_usd: None,
                 token_usage: Usage::default(),
                 duration_ms: start.elapsed().as_millis() as u64,
                 snapshot_id: None,
@@ -1669,11 +1721,12 @@ async fn execute_single_task(
     // Merge preflight findings (deterministic) with verified agent findings.
     // Deterministic preflight diagnostics (e.g. LSP compile errors) must never
     // be filtered out by the probabilistic verifier.
-    let (verified_agent_findings, verification) = crate::jev::verify_findings_with_context(
+    let (verified_agent_findings, verification) = crate::jev::verify_with_budget(
         &config.task.verify,
         agent_result.findings,
         Some(&config.workspace),
         Some(provider),
+        budget.map(|b| (run_usage, b)),
     )
     .await;
     let all_findings = [preflight_findings, verified_agent_findings].concat();
@@ -1684,6 +1737,11 @@ async fn execute_single_task(
 
     let gate_result = RuleEngine::evaluate(&all_findings, &config.task.gating_rules);
     warn_ungated_high_severity(&gate_result);
+
+    agent_result.incomplete_reason = budget
+        .and_then(Budget::stopped)
+        .or(agent_result.incomplete_reason);
+    let total_usage = run_usage.snapshot();
 
     // Fail closed on incomplete runs (context truncated, iteration limit,
     // token cap, or malformed final answer): a partial sweep with zero
@@ -1733,7 +1791,8 @@ async fn execute_single_task(
             agent_result.incomplete_reason,
             &all_findings,
             exit_code,
-            &agent_result.usage,
+            &total_usage,
+            budget.map(Budget::spent),
             agent_result.duration_ms,
             verification.as_ref(),
         );
@@ -1756,7 +1815,8 @@ async fn execute_single_task(
         task_id,
         exit_code,
         findings: all_findings,
-        token_usage: agent_result.usage,
+        cost_usd: budget.map(Budget::spent),
+        token_usage: total_usage,
         duration_ms: agent_result.duration_ms,
         snapshot_id,
         errors,
@@ -1778,10 +1838,11 @@ fn write_run_summary(
     findings: &[Finding],
     exit_code: u32,
     usage: &Usage,
+    cost_usd: Option<f64>,
     duration_ms: u64,
     verification: Option<&crate::types::VerificationSummary>,
 ) {
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "task_id": task_id,
         "status": status,
         "reason": incomplete_reason,
@@ -1791,6 +1852,9 @@ fn write_run_summary(
         "duration_ms": duration_ms,
         "verification": verification,
     });
+    if let Some(cost) = cost_usd {
+        summary["cost_usd"] = cost.into();
+    }
     match serde_json::to_string_pretty(&summary)
         .map_err(|e| e.to_string())
         .and_then(|content| std::fs::write(path, content).map_err(|e| e.to_string()))
@@ -2240,6 +2304,7 @@ mod tests {
                 output_tokens: 5,
                 total_tokens: 15,
             },
+            Some(0.012),
             1234,
             None,
         );
@@ -2251,6 +2316,7 @@ mod tests {
         assert_eq!(parsed["exit_code"], 2);
         assert_eq!(parsed["token_usage"]["total_tokens"], 15);
         assert_eq!(parsed["duration_ms"], 1234);
+        assert_eq!(parsed["cost_usd"], 0.012);
 
         // Complete run: reason serializes to null, not a string.
         write_run_summary(
@@ -2261,6 +2327,7 @@ mod tests {
             &[],
             0,
             &Usage::default(),
+            None,
             0,
             None,
         );
@@ -2558,6 +2625,7 @@ mod tests {
             &[],
             2,
             &Usage::default(),
+            None,
             42,
             &records,
             None,
@@ -2809,6 +2877,301 @@ mod tests {
             config_path: None,
             review_range: None,
         }
+    }
+
+    fn priced_config(root: &Path, server: &MockLlmServer, name: &str) -> Config {
+        let mut cfg = make_mock_config(root, &server.base_url, name);
+        cfg.task.pricing.insert(
+            "mock-model".into(),
+            crate::types::ModelPrice {
+                input_per_million: 1.0,
+                output_per_million: 2.0,
+            },
+        );
+        cfg.task.max_cost_usd = Some(1.0);
+        cfg
+    }
+
+    fn priced_reply(prompt_tokens: u64) -> (u16, String) {
+        let (_, body) = openai_reply(r#"{"findings":[]}"#, "stop");
+        let mut value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        value["usage"] = serde_json::json!({
+            "prompt_tokens": prompt_tokens, "completion_tokens": 0, "total_tokens": prompt_tokens
+        });
+        (200, value.to_string())
+    }
+
+    #[tokio::test]
+    async fn cost_cap_refuses_unaffordable_requests_and_checks_final_stop() {
+        let tmp = TempDir::new().unwrap();
+        let server = spawn_mock_llm(vec![priced_reply(120_000)]).await;
+        let mut cfg = priced_config(tmp.path(), &server, "cost-stop");
+        cfg.task.max_cost_usd = Some(0.000001);
+        let denied = execute_task(&cfg).await;
+        assert_eq!(denied.incomplete_reason, Some(IncompleteReason::CostCap));
+        assert_eq!(denied.cost_usd, Some(0.0));
+        assert!(server.requests.lock().unwrap().is_empty());
+
+        // The provider billed more input than was visible to the client.
+        cfg.task.max_cost_usd = Some(0.1);
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.status, RunStatus::Incomplete);
+        assert_eq!(report.exit_code, 2);
+        assert_eq!(report.cost_usd, Some(0.12));
+        assert_eq!(report.token_usage.input_tokens, 120_000);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cfg.summary.unwrap()).unwrap()).unwrap();
+        assert_eq!(summary["reason"], "cost_cap");
+        assert_eq!(summary["cost_usd"], 0.12);
+        let sarif: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cfg.output).unwrap()).unwrap();
+        assert_eq!(
+            sarif["runs"][0]["invocations"][0]["properties"]["incompleteReason"],
+            "cost_cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn cost_cap_allows_an_exact_fit_on_the_final_response() {
+        let tmp = TempDir::new().unwrap();
+        let server = spawn_mock_llm(vec![priced_reply(100_000)]).await;
+        let mut cfg = priced_config(tmp.path(), &server, "cost-exact");
+        cfg.task.max_cost_usd = Some(0.10);
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.status, RunStatus::Complete);
+        assert_eq!(report.exit_code, 0);
+        assert_eq!(report.cost_usd, Some(0.1));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cost_cap_rejects_missing_partial_or_ambiguous_usage_without_retry() {
+        let tmp = TempDir::new().unwrap();
+        for (status, body) in [
+            (200, r#"{"choices":[{"message":{"content":"{}"}}]}"#),
+            (
+                200,
+                r#"{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":2}}"#,
+            ),
+            (
+                200,
+                r#"{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":0,"completion_tokens":0}}"#,
+            ),
+            (
+                200,
+                r#"{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":99}}"#,
+            ),
+            (200, r#"{"choices":["#),
+            (503, "gateway lost the response"),
+        ] {
+            let server = spawn_mock_llm(vec![(status, body.to_owned())]).await;
+            let cfg = priced_config(tmp.path(), &server, "cost-missing");
+            let report = execute_task(&cfg).await;
+            assert_eq!(
+                report.incomplete_reason,
+                Some(IncompleteReason::CostUnknown)
+            );
+            assert_eq!(report.exit_code, 2);
+            assert_eq!(server.requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn cost_cap_accounts_for_corrections_and_keeps_spend_on_error() {
+        let (_tmp, root) = setup_repo_with_pr().await;
+        let server = spawn_mock_llm(vec![
+            openai_reply("not JSON", "stop"),
+            priced_reply(100_000),
+        ])
+        .await;
+        let mut cfg = priced_config(&root, &server, "cost-correction");
+        cfg.task.max_cost_usd = Some(0.1);
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.incomplete_reason, Some(IncompleteReason::CostCap));
+        assert_eq!(report.cost_usd, Some(0.10018));
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+
+        let server = spawn_mock_llm(vec![
+            git_diff_reply("plain.txt"),
+            (400, "bad request".into()),
+        ])
+        .await;
+        let cfg = priced_config(&root, &server, "cost-error");
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.status, RunStatus::Error);
+        assert_eq!(report.cost_usd, Some(0.00018));
+        assert_eq!(report.token_usage.total_tokens, 150);
+    }
+
+    #[tokio::test]
+    async fn cost_cap_serializes_competing_reservations_in_both_shard_modes() {
+        let (_tmp, root) = setup_repo_with_pr().await;
+        for concurrency in [1, 2] {
+            let server = spawn_mock_llm(vec![priced_reply(100_000), priced_reply(100_000)]).await;
+            let mut cfg = priced_config(&root, &server, "cost-shards");
+            let mut sh = sharding_cfg("HEAD~1");
+            sh.max_files_per_shard = 1;
+            sh.concurrency = concurrency;
+            sh.contract_summary.enabled = false;
+            sh.max_total_cost_usd = Some(0.10);
+            cfg.task.sharding = Some(sh);
+            cfg.task.max_output_tokens = Some(100_000);
+            let report = execute_task(&cfg).await;
+            assert_eq!(report.status, RunStatus::Incomplete);
+            assert_eq!(report.incomplete_reason, Some(IncompleteReason::CostCap));
+            assert_eq!(report.cost_usd, Some(0.1));
+            let requests = server.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!((1..50_000).contains(&requests[0]["max_tokens"].as_u64().unwrap()));
+            let summary: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(cfg.summary.unwrap()).unwrap()).unwrap();
+            assert_eq!(summary["cost_usd"], 0.1);
+            assert_eq!(summary["reason"], "cost_cap");
+            assert!(summary["shards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["reason"] == "cost_cap"));
+        }
+    }
+
+    #[tokio::test]
+    async fn cost_cap_does_not_reset_task_budget_or_silently_pass_on_last_shard() {
+        let (_tmp, root) = setup_repo_with_pr().await;
+        let server = spawn_mock_llm(vec![priced_reply(100_000), priced_reply(100_000)]).await;
+        let mut cfg = priced_config(&root, &server, "cost-last");
+        let mut sh = sharding_cfg("HEAD~1");
+        sh.max_files_per_shard = 1;
+        sh.contract_summary.enabled = false;
+        sh.max_total_cost_usd = Some(2.0);
+        sh.per_shard.max_cost_usd = Some(0.5);
+        cfg.task.sharding = Some(sh);
+        cfg.task.max_cost_usd = Some(0.15);
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.exit_code, 2);
+        assert_eq!(report.incomplete_reason, Some(IncompleteReason::CostCap));
+        assert_eq!(report.cost_usd, Some(0.2));
+    }
+
+    #[tokio::test]
+    async fn cost_cap_charges_pass_one_to_its_original_shard_at_the_override_rate() {
+        let (_tmp, root) = setup_repo_with_pr().await;
+        let server = spawn_mock_llm(vec![priced_reply(50_000), priced_reply(50_000)]).await;
+        let mut cfg = priced_config(&root, &server, "cost-pass-one");
+        cfg.task.max_cost_usd = None;
+        cfg.task.pricing.insert(
+            "summary".into(),
+            crate::types::ModelPrice {
+                input_per_million: 2.0,
+                output_per_million: 3.0,
+            },
+        );
+        let mut sh = sharding_cfg("HEAD~1");
+        sh.max_files_per_shard = 1;
+        sh.contract_summary.model = Some("summary".into());
+        sh.per_shard.max_cost_usd = Some(0.1);
+        cfg.task.sharding = Some(sh);
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.incomplete_reason, Some(IncompleteReason::CostCap));
+        // The production shard used its allowance in Pass-1. The .txt
+        // shard skips Pass-1 and can still use its own review budget.
+        assert_eq!(report.cost_usd, Some(0.15));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["model"], "summary");
+        assert_eq!(requests[1]["model"], "mock-model");
+        assert!(requests[1]["messages"].to_string().contains("plain.txt"));
+    }
+
+    #[tokio::test]
+    async fn cost_cap_still_checks_pass_one_on_cache_hits() {
+        let (_tmp, root) = setup_repo_with_pr().await;
+        let server = spawn_mock_llm(vec![
+            openai_reply("[]", "stop"),
+            priced_reply(10),
+            priced_reply(10),
+            priced_reply(60_000),
+        ])
+        .await;
+        let mut cfg = priced_config(&root, &server, "cost-cached");
+        let mut sh = sharding_cfg("HEAD~1");
+        sh.cache_dir = Some(root.join("cache"));
+        sh.max_files_per_shard = 1;
+        sh.per_shard.max_cost_usd = Some(0.05);
+        cfg.task.sharding = Some(sh);
+        assert_eq!(execute_task(&cfg).await.status, RunStatus::Complete);
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.incomplete_reason, Some(IncompleteReason::CostCap));
+        assert_eq!(report.cost_usd, Some(0.06));
+        assert_eq!(server.requests.lock().unwrap().len(), 4);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cfg.summary.unwrap()).unwrap()).unwrap();
+        assert!(summary["shards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["status"] == "cached"));
+    }
+
+    #[tokio::test]
+    async fn cost_cap_applies_to_the_auto_fast_path() {
+        let (_tmp, root) = setup_repo_with_pr().await;
+        let server = spawn_mock_llm(vec![priced_reply(5)]).await;
+        let mut cfg = priced_config(&root, &server, "cost-auto");
+        cfg.task.max_cost_usd = None;
+        let mut sh = sharding_cfg("HEAD~1");
+        sh.mode = ShardingMode::Auto;
+        sh.auto_threshold_files = 10;
+        sh.auto_threshold_bytes = 100_000;
+        sh.per_shard.max_cost_usd = Some(0.000001);
+        cfg.task.sharding = Some(sh);
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.incomplete_reason, Some(IncompleteReason::CostCap));
+        assert!(server.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cost_cap_bisects_an_unaffordable_prompt_without_resetting_credit() {
+        let (_tmp, root) = setup_repo_with_pr().await;
+        for file in ["left.txt", "right.txt"] {
+            std::fs::write(root.join(file), "content ".repeat(6250)).unwrap();
+        }
+        git_cmd(&root, &["add", "."]).await;
+        git_cmd(&root, &["commit", "-m", "large diff"]).await;
+        let server = spawn_mock_llm(vec![priced_reply(90_000), priced_reply(1)]).await;
+        let mut cfg = priced_config(&root, &server, "cost-bisect");
+        let mut sh = sharding_cfg("HEAD~1");
+        sh.per_shard.max_cost_usd = Some(0.09);
+        cfg.task.sharding = Some(sh);
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.incomplete_reason, Some(IncompleteReason::CostCap));
+        assert_eq!(report.cost_usd, Some(0.09));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cfg.summary.unwrap()).unwrap()).unwrap();
+        let shards = summary["shards"].as_array().unwrap();
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0]["files"], serde_json::json!(["left.txt"]));
+        assert_eq!(shards[0]["status"], "complete");
+        assert_eq!(shards[1]["files"], serde_json::json!(["right.txt"]));
+        assert_eq!(shards[1]["reason"], "cost_cap");
+    }
+
+    #[tokio::test]
+    async fn cost_cap_includes_llm_verification() {
+        let tmp = TempDir::new().unwrap();
+        let server = spawn_mock_llm(vec![
+            openai_reply(r#"{"findings":[{"rule_id":"x","severity":"warning","message":"test","evidence":"here"}]}"#, "stop"),
+            openai_reply(r#"{"probability":0.95}"#, "stop"),
+        ]).await;
+        let mut cfg = priced_config(tmp.path(), &server, "cost-verifier");
+        cfg.task.verify.enabled = true;
+        cfg.task.verify.provider = crate::types::VerifyProvider::Llm;
+        let report = execute_task(&cfg).await;
+        assert_eq!(report.cost_usd, Some(0.00036));
+        assert_eq!(report.token_usage.total_tokens, 300);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

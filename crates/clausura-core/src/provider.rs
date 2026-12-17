@@ -1,3 +1,4 @@
+use crate::cost::{Budget, ACTIVE_REQUEST};
 use crate::types::{
     ChatResponse, FinishReason, Message, ProviderError, Role, ToolCall, ToolDef, Usage,
     VendorConfig, VendorType,
@@ -53,10 +54,7 @@ pub(crate) struct UsageCounter(Arc<Mutex<Usage>>);
 
 impl UsageCounter {
     pub(crate) fn add(&self, usage: &Usage) {
-        let mut total = self.0.lock().unwrap();
-        total.input_tokens += usage.input_tokens;
-        total.output_tokens += usage.output_tokens;
-        total.total_tokens += usage.total_tokens;
+        self.0.lock().unwrap().accumulate(usage);
     }
 
     pub(crate) fn snapshot(&self) -> Usage {
@@ -64,29 +62,70 @@ impl UsageCounter {
     }
 
     pub(crate) fn track(&self, inner: Arc<dyn Provider>) -> Arc<dyn Provider> {
+        self.track_cost(inner, None)
+    }
+
+    pub(crate) fn track_cost(
+        &self,
+        inner: Arc<dyn Provider>,
+        budget: Option<&Budget>,
+    ) -> Arc<dyn Provider> {
         Arc::new(MeteredProvider {
             inner,
-            counter: self.clone(),
+            counter: Some(self.clone()),
+            budget: budget.cloned(),
         })
     }
 }
 
-struct MeteredProvider {
-    inner: Arc<dyn Provider>,
-    counter: UsageCounter,
+pub(crate) struct MeteredProvider<P> {
+    inner: P,
+    counter: Option<UsageCounter>,
+    budget: Option<Budget>,
 }
 
-impl MeteredProvider {
-    fn record(&self, response: ChatResponse) -> ChatResponse {
-        self.counter.add(&response.usage);
-        response
+impl<P> MeteredProvider<P> {
+    pub(crate) fn new(inner: P, budget: Budget) -> Self {
+        Self {
+            inner,
+            budget: Some(budget),
+            counter: None,
+        }
+    }
+}
+
+impl<P: std::ops::Deref> MeteredProvider<P>
+where
+    P::Target: Provider,
+{
+    async fn record(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        request: impl std::future::Future<Output = Result<ChatResponse, ProviderError>>,
+    ) -> Result<ChatResponse, ProviderError> {
+        let response = match &self.budget {
+            Some(budget) => {
+                budget
+                    .call(self.inner.model(), messages, tools, request)
+                    .await?
+            }
+            None => request.await?,
+        };
+        if let Some(counter) = &self.counter {
+            counter.add(&response.usage);
+        }
+        Ok(response)
     }
 }
 
 #[async_trait]
-impl Provider for MeteredProvider {
+impl<P: std::ops::Deref + Send + Sync> Provider for MeteredProvider<P>
+where
+    P::Target: Provider,
+{
     async fn chat(&self, messages: &[Message]) -> Result<ChatResponse, ProviderError> {
-        self.inner.chat(messages).await.map(|r| self.record(r))
+        self.record(messages, &[], self.inner.chat(messages)).await
     }
 
     async fn chat_with_tools(
@@ -94,10 +133,8 @@ impl Provider for MeteredProvider {
         messages: &[Message],
         tools: &[ToolDef],
     ) -> Result<ChatResponse, ProviderError> {
-        self.inner
-            .chat_with_tools(messages, tools)
+        self.record(messages, tools, self.inner.chat_with_tools(messages, tools))
             .await
-            .map(|r| self.record(r))
     }
 
     async fn chat_without_tool_calls(
@@ -105,10 +142,12 @@ impl Provider for MeteredProvider {
         messages: &[Message],
         tools: &[ToolDef],
     ) -> Result<ChatResponse, ProviderError> {
-        self.inner
-            .chat_without_tool_calls(messages, tools)
-            .await
-            .map(|r| self.record(r))
+        self.record(
+            messages,
+            tools,
+            self.inner.chat_without_tool_calls(messages, tools),
+        )
+        .await
     }
 
     fn count_tokens(&self, text: &str) -> u64 {
@@ -204,6 +243,65 @@ fn log_retries_exhausted(max_retries: u32, err: &ProviderError) {
     );
 }
 
+// A capped call needs both counters. Preserve the existing tolerant parsing
+// for uncapped providers, including gateways that omit usage entirely.
+fn response_usage(data: &serde_json::Value, anthropic: bool) -> Result<Usage, ProviderError> {
+    let u = &data["usage"];
+    let capped = ACTIVE_REQUEST.try_with(|_| ()).is_ok();
+    let read = |key: &str| match u[key].as_u64() {
+        Some(n) => Ok(n),
+        None if capped => Err(ProviderError::CostUnknown),
+        None => Ok(0),
+    };
+    let (mut input, output) = if anthropic {
+        (read("input_tokens")?, read("output_tokens")?)
+    } else {
+        (read("prompt_tokens")?, read("completion_tokens")?)
+    };
+    if anthropic && capped {
+        // Anthropic separates cached input from ordinary input. The OpenAI
+        // prompt token count already includes its cached subset.
+        for key in ["cache_creation_input_tokens", "cache_read_input_tokens"] {
+            if u.get(key).is_some() {
+                input = input
+                    .checked_add(read(key)?)
+                    .ok_or(ProviderError::CostUnknown)?;
+            }
+        }
+    }
+    let total = if capped {
+        let n = input
+            .checked_add(output)
+            .filter(|n| *n > 0)
+            .ok_or(ProviderError::CostUnknown)?;
+        if !anthropic && u.get("total_tokens").is_some() && read("total_tokens")? != n {
+            return Err(ProviderError::CostUnknown);
+        }
+        n
+    } else if anthropic {
+        input.saturating_add(output)
+    } else {
+        u["total_tokens"].as_u64().unwrap_or(0)
+    };
+    let usage = Usage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: total,
+    };
+    if let Ok(result) = ACTIVE_REQUEST.try_with(|req| req.record(&usage, u)) {
+        result?;
+    }
+    Ok(usage)
+}
+
+fn malformed_response(message: &str) -> ProviderError {
+    if ACTIVE_REQUEST.try_with(|_| ()).is_ok() {
+        ProviderError::CostUnknown
+    } else {
+        ProviderError::BadRequest(message.into())
+    }
+}
+
 /// Shared HTTP POST + exponential-backoff retry loop used by all LLM providers.
 ///
 /// Retries on HTTP 429, 5xx (honoring `Retry-After` on 429/503), and transient
@@ -213,22 +311,25 @@ async fn send_json_with_retry(
     client: &Client,
     url: &str,
     headers: &[(&str, &str)],
-    body: &serde_json::Value,
+    mut body: serde_json::Value,
     max_retries: u32,
     treat_403_as_auth: bool,
 ) -> Result<serde_json::Value, ProviderError> {
+    // A reply lost after dispatch may already have incurred charges. Under
+    // a USD cap retry only explicit rejections, never an ambiguous attempt.
     let mut last_error = None;
     let mut retry_after = None;
     for attempt in 0..=max_retries {
         if attempt > 0 {
             tokio::time::sleep(retry_delay(attempt, retry_after.take())).await;
         }
+        let limited = crate::cost::prepare_dispatch(&mut body)?;
 
         let mut req = client.post(url).header("Content-Type", "application/json");
         for (name, value) in headers {
             req = req.header(*name, *value);
         }
-        let response = req.json(body).send().await;
+        let response = req.json(&body).send().await;
 
         match response {
             Ok(resp) => {
@@ -245,11 +346,16 @@ async fn send_json_with_retry(
                         }
                         Err(e) => ProviderError::NetworkError(e),
                     };
+                    if limited {
+                        return Err(ProviderError::CostUnknown);
+                    }
                     if attempt < max_retries {
                         log_retry(attempt, max_retries, &err.to_string());
                     }
                     last_error = Some(err);
                     continue;
+                } else if limited && status.as_u16() == 408 {
+                    return Err(ProviderError::CostUnknown);
                 } else if status.as_u16() == 429 {
                     retry_after = retry_after_secs(&resp);
                     log_retry(
@@ -260,6 +366,9 @@ async fn send_json_with_retry(
                     last_error = Some(ProviderError::RateLimited("Rate limited".into()));
                     continue;
                 } else if status.is_server_error() {
+                    if limited {
+                        return Err(ProviderError::CostUnknown);
+                    }
                     if status.as_u16() == 503 {
                         retry_after = retry_after_secs(&resp);
                     }
@@ -289,6 +398,9 @@ async fn send_json_with_retry(
                 }
             }
             Err(e) => {
+                if limited && !e.is_connect() {
+                    return Err(ProviderError::CostUnknown);
+                }
                 if e.is_timeout() {
                     log_retry(attempt, max_retries, "request timed out");
                     last_error = Some(ProviderError::Timeout("Request timed out".into()));
@@ -473,14 +585,17 @@ impl OpenAICompatibleProvider {
         tools: Option<&[ToolDef]>,
         disable_tool_calls: bool,
     ) -> Result<ChatResponse, ProviderError> {
-        let url = format!("{}/chat/completions", self.config.base_url);
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
         let body = self.build_request_body_with_choice(messages, tools, disable_tool_calls);
         let auth = format!("Bearer {}", self.config.api_key);
         let data = send_json_with_retry(
             &self.client,
             &url,
             &[("Authorization", auth.as_str())],
-            &body,
+            body,
             self.config.max_retries,
             false,
         )
@@ -492,13 +607,14 @@ impl OpenAICompatibleProvider {
     pub(crate) fn parse_response(
         response: serde_json::Value,
     ) -> Result<ChatResponse, ProviderError> {
-        let choice = response["choices"][0]
-            .as_object()
-            .ok_or_else(|| ProviderError::BadRequest("Missing choices[0]".into()))?;
-
-        let message = choice["message"]
-            .as_object()
-            .ok_or_else(|| ProviderError::BadRequest("Missing message".into()))?;
+        let choice = &response["choices"][0];
+        if !choice.is_object() {
+            return Err(malformed_response("Missing choices[0]"));
+        }
+        let message = &choice["message"];
+        if !message.is_object() {
+            return Err(malformed_response("Missing message"));
+        }
 
         let content = message["content"].as_str().unwrap_or_default().to_string();
         let role_str = message["role"].as_str().unwrap_or("assistant");
@@ -539,14 +655,7 @@ impl OpenAICompatibleProvider {
                 .unwrap_or_default()
         });
 
-        let usage = response
-            .get("usage")
-            .map(|u| Usage {
-                input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
-                output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
-                total_tokens: u["total_tokens"].as_u64().unwrap_or(0),
-            })
-            .unwrap_or_default();
+        let usage = response_usage(&response, false)?;
 
         let mut parsed_message = Message::new(role, content);
         parsed_message.reasoning_content = message
@@ -810,7 +919,7 @@ impl AnthropicProvider {
         messages: &[Message],
         tools: Option<&[ToolDef]>,
     ) -> Result<ChatResponse, ProviderError> {
-        let url = format!("{}/v1/messages", self.config.base_url);
+        let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
         let body = self.build_request_body(messages, tools);
         let data = send_json_with_retry(
             &self.client,
@@ -819,7 +928,7 @@ impl AnthropicProvider {
                 ("x-api-key", self.config.api_key.as_str()),
                 ("anthropic-version", "2023-06-01"),
             ],
-            &body,
+            body,
             self.config.max_retries,
             true,
         )
@@ -831,7 +940,7 @@ impl AnthropicProvider {
         // Extract text content and tool calls from Anthropic response
         let content_blocks = data["content"]
             .as_array()
-            .ok_or_else(|| ProviderError::BadRequest("Missing content array".into()))?;
+            .ok_or_else(|| malformed_response("Missing content array"))?;
 
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
@@ -863,24 +972,9 @@ impl AnthropicProvider {
             None => FinishReason::Stop,
         };
 
-        let usage = data
-            .get("usage")
-            .map(|u| Usage {
-                input_tokens: u["input_tokens"].as_u64().unwrap_or(0),
-                output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
-                total_tokens: 0,
-            })
-            .unwrap_or_default();
-
-        let total_usage = Usage {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            total_tokens: usage.input_tokens + usage.output_tokens,
-        };
-
         Ok(ChatResponse {
             message: Message::new(Role::Assistant, content),
-            usage: total_usage,
+            usage: response_usage(data, true)?,
             finish_reason,
             tool_calls: if tool_calls.is_empty() {
                 None
@@ -972,7 +1066,10 @@ impl CustomProvider {
         tools: &[ToolDef],
         disable_tool_calls: bool,
     ) -> Result<ChatResponse, ProviderError> {
-        let url = format!("{}/chat/completions", self.config.base_url);
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
 
         let mut body = serde_json::json!({
             "model": self.config.model,
@@ -1001,7 +1098,7 @@ impl CustomProvider {
             &self.client,
             &url,
             &[(self.config.auth_header.as_str(), auth_val.as_str())],
-            &body,
+            body,
             self.config.max_retries,
             true,
         )
@@ -1266,6 +1363,182 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn cost_cap_counts_anthropic_cache_tokens_once() {
+        let data = serde_json::json!({"usage":{
+            "input_tokens":11, "cache_read_input_tokens":7,
+            "cache_creation_input_tokens":2, "output_tokens":5
+        }});
+        assert_eq!(response_usage(&data, true).unwrap().total_tokens, 16);
+        ACTIVE_REQUEST.scope(crate::cost::test_request(crate::cost::test_budget(None)), async {
+            let usage = response_usage(&data, true).unwrap();
+            assert_eq!(usage.input_tokens, 20);
+            assert_eq!(usage.total_tokens, 25);
+            let openai = serde_json::json!({"usage":{
+                "prompt_tokens":20, "completion_tokens":5, "prompt_tokens_details":{"cached_tokens":7}
+            }});
+            assert_eq!(response_usage(&openai, false).unwrap(), usage);
+        }).await;
+    }
+
+    fn priced_task(vendor: &str, model: &str) -> crate::types::TaskContract {
+        serde_json::from_value(serde_json::json!({
+            "id": "test", "name": "review", "vendor":vendor, "model": model,
+            "prompt_template": "Review", "token_budget": 8000, "max_cost_usd": 0.5,
+            "timeout_secs": 30, "max_iterations": 4, "gating_rules": []
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pricing_http_limits_and_settlement_use_the_right_provider() {
+        for (vendor, model) in [
+            ("openai", "gpt-5.4-mini"),
+            ("openrouter", "openai/gpt-5.4-mini"),
+        ] {
+            let task = priced_task(vendor, model);
+            let budget = Budget::new(&task).unwrap().unwrap();
+            let server = MockServer::start().await;
+            Mock::given(matchers::method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message":{"content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":100000,"completion_tokens":10000,
+                        "prompt_tokens_details":{"cached_tokens":40000},
+                        "cost":0.55,"is_byok":false}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            // Keep the actual transport local while exercising the resolved pricing policy.
+            let provider = OpenAICompatibleProvider::new(OpenAIProviderConfig {
+                model: model.into(),
+                base_url: server.uri(),
+                max_tokens: Some(1024),
+                ..Default::default()
+            })
+            .unwrap();
+            let metered = MeteredProvider::new(&provider, budget.clone());
+            metered
+                .chat(&[Message::new(Role::User, "review")])
+                .await
+                .unwrap();
+            let body: serde_json::Value = server.received_requests().await.unwrap()[0]
+                .body_json()
+                .unwrap();
+            if vendor == "openai" {
+                assert_eq!(body["max_completion_tokens"], 1024);
+                assert!(body.get("max_tokens").is_none());
+                assert!(body.get("provider").is_none());
+                // 60k at 0.75 + 40k at 0.075 + 10k at 4.50, per million.
+                assert_eq!(budget.spent(), 0.093);
+                assert_eq!(budget.stopped(), None);
+            } else {
+                assert_eq!(body["max_tokens"], 1024);
+                assert_eq!(
+                    body["provider"]["max_price"],
+                    serde_json::json!({
+                        "prompt":0.75, "completion":4.5, "request":0
+                    })
+                );
+                assert_eq!(budget.spent(), 0.55);
+                assert!(matches!(
+                    metered.chat(&[]).await,
+                    Err(ProviderError::CostCap)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pricing_requires_a_known_openrouter_charge_unless_manually_priced() {
+        let model = "openai/gpt-5.4-mini";
+        let mut task = priced_task("openrouter", model);
+        let reply = |cost: serde_json::Value, byok: bool| async move {
+            OpenAICompatibleProvider::parse_response(serde_json::json!({
+                "choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":100000,"completion_tokens":10000,
+                    "cost":cost,"is_byok":byok}
+            }))
+        };
+        for (cost, byok) in [
+            (serde_json::Value::Null, false),
+            (serde_json::json!(-1), false),
+            (serde_json::json!("0.01"), false),
+            (serde_json::json!(0.01), true),
+        ] {
+            let budget = Budget::new(&task).unwrap().unwrap();
+            assert!(matches!(
+                budget.call(model, &[], &[], reply(cost, byok)).await,
+                Err(ProviderError::CostUnknown)
+            ));
+            assert_eq!(
+                budget.stopped(),
+                Some(crate::types::IncompleteReason::CostUnknown)
+            );
+        }
+        task.pricing.insert(
+            model.into(),
+            crate::types::ModelPrice {
+                input_per_million: 1.0,
+                output_per_million: 2.0,
+            },
+        );
+        let budget = Budget::new(&task).unwrap().unwrap();
+        budget
+            .call(model, &[], &[], reply(serde_json::json!(0.99), true))
+            .await
+            .unwrap();
+        assert_eq!(budget.spent(), 0.12);
+    }
+
+    #[tokio::test]
+    async fn pricing_anthropic_uses_the_combined_prompt_for_tiers_and_splits_cache_writes() {
+        let model = "claude-haiku-5-5";
+        let task = priced_task("anthropic", model);
+        let budget = Budget::new(&task).unwrap().unwrap();
+        let reply = |input| async move {
+            AnthropicProvider::parse_response(&serde_json::json!({
+                "content":[{"type":"text","text":"ok"}],
+                "usage":{"input_tokens":input, "output_tokens":1000,
+                    "cache_read_input_tokens":50000,"cache_creation_input_tokens":30000,
+                    "cache_creation":{"ephemeral_5m_input_tokens":20000,"ephemeral_1h_input_tokens":10000}}
+            }))
+        };
+        let response = budget.call(model, &[], &[], reply(20000)).await.unwrap();
+        assert_eq!(response.usage.input_tokens, 100000);
+        // 20k ordinary + 50k read + 20k short + 10k long + 1k output.
+        assert_eq!(budget.spent(), 0.0075);
+        budget.call(model, &[], &[], reply(20001)).await.unwrap();
+        assert_eq!(budget.spent(), 0.0450005);
+    }
+
+    #[tokio::test]
+    async fn pricing_rejects_bad_cache_totals_and_keeps_parallel_charges_separate() {
+        let task = priced_task("openai", "gpt-5.4-mini");
+        let budget = Budget::new(&task).unwrap().unwrap();
+        let other = budget.for_vendor(&VendorConfig::from_name("openrouter"));
+        let reply = |read| async move {
+            tokio::task::yield_now().await;
+            OpenAICompatibleProvider::parse_response(serde_json::json!({
+                "choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":100000,"completion_tokens":10000, "cost":0.01,
+                    "prompt_tokens_details":{"cached_tokens":read}}
+            }))
+        };
+        let (direct, routed) = tokio::join!(
+            budget.call(&task.model, &[], &[], reply(0)),
+            other.call("openai/gpt-5.4-mini", &[], &[], reply(0)),
+        );
+        direct.unwrap();
+        routed.unwrap();
+        assert_eq!(budget.spent(), 0.13);
+        assert!(matches!(
+            budget.call(&task.model, &[], &[], reply(100001)).await,
+            Err(ProviderError::CostUnknown)
+        ));
+        assert_eq!(budget.spent(), 0.13);
+    }
+
+    #[tokio::test]
     async fn test_simple_chat() {
         let mock_server = MockServer::start().await;
 
@@ -1477,7 +1750,7 @@ pub mod tests {
             }
         });
         let result =
-            send_json_with_retry(&Client::new(), &url, &[], &serde_json::json!({}), 2, false)
+            send_json_with_retry(&Client::new(), &url, &[], serde_json::json!({}), 2, false)
                 .await
                 .unwrap();
         assert_eq!(result, serde_json::json!({}));
@@ -1497,7 +1770,7 @@ pub mod tests {
                 &Client::new(),
                 &server.uri(),
                 &[],
-                &serde_json::json!({}),
+                serde_json::json!({}),
                 2,
                 false,
             )

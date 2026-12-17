@@ -230,12 +230,125 @@ This is separate from `max_total_tokens`:
 ```yaml
 task:
   token_budget: 32000        # context window budget
-  max_total_tokens: 200000   # stop after $X worth of API calls
+  max_total_tokens: 200000   # stop after 200,000 billed tokens
 ```
+
+### USD budgets
+
+For a supported endpoint and model, add one field to your existing task.
+
+```yaml
+version: "1"
+task:
+  name: budgeted-review
+  vendor: openai
+  model: gpt-5.4-mini
+  max_cost_usd: 0.50
+```
+
+To try it on an existing configuration without changing YAML, set
+`CLAUSURA_MAX_COST_USD=0.50`. It overrides `task.max_cost_usd`.
+Check the resolved model IDs and rates offline with `clausura run --dry-run`.
+For an example using a separate configuration file, run the following commands
+from the repository root.
+
+```bash
+clausura pricing
+clausura pricing --vendor openai
+clausura run --config examples/usd-budget.yaml --dry-run
+```
+
+#### How rates are selected
+
+1. An exact model ID in `task.pricing` takes precedence across providers.
+   This flat rate applies to every input token, including cached input and
+   writes. It also overrides OpenRouter routing limits and cost accounting.
+   Use conservative rates if your deployment has several price tiers.
+2. Otherwise Clausura matches the effective API endpoint and full model ID
+   against its [Models.dev](https://github.com/anomalyco/models.dev) snapshot.
+   No price service is contacted during builds or reviews. Each distinct
+   review, contract summary and LLM verification model needs a match.
+3. If any price is missing, validation fails before the first request. A
+   custom URL or a gateway alias needs an explicit price even if its model
+   shares a name with a public model. An uncapped task needs no price table.
+
+For example, to override the price of an internal endpoint, supply both
+USD rates per million tokens. These example rates are illustrative.
+
+```yaml
+task:
+  name: internal-review
+  vendor:
+    type: openai_compatible
+    base_url: https://gateway.example.com/v1
+  model: team/review
+  max_cost_usd: 0.50
+  pricing:
+    team/review:
+      input_per_million: 1.00
+      output_per_million: 4.00
+```
+
+Use positive, finite values. USD limits have 12 decimal places of precision
+and per-million rates have six. Finer limits round down and finer rates
+round up. Invalid environment overrides fail validation.
+
+#### What the budget covers
+
+- `task.max_cost_usd` covers the whole invocation, including compaction,
+  JSON correction and LLM verification. Every invocation, including
+  `--resume`, starts a new budget. Reused results are free. New model calls
+  still count. External tools, MCP servers and the Jev API are outside it.
+- `task.sharding.max_total_cost_usd` adds a second ceiling. The lower run
+  limit wins. The LLM verifier runs after shard aggregation, so use a run
+  limit to bound that step.
+- `task.sharding.per_shard.max_cost_usd` covers one original shard, its
+  contract summary, retries and split children. `mode: auto` treats a small
+  review as one shard. `mode: off` ignores both sharding limits.
+
+#### How calls are priced
+
+The bundled rates assume standard global text inference. Special contracts,
+regional premiums and nonstandard service tiers may change your bill.
+Clausura selects the context tier from each request's reported input,
+including cached tokens. It uses separate read and write rates when those
+counters and prices are available. For example, at $0.75 per million input
+tokens and $4.50 per million output tokens, 100,000 uncached input tokens
+and 10,000 output tokens cost $0.12. A $0.50 task would have $0.38 left.
+
+[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/) peak rates
+use the dispatch time in UTC and the published Chinese holiday schedules
+for [2026](https://www.beijing.gov.cn/fwcj/calendar/shts/690abd58091e1a7398401381.html)
+and [2027](https://gaj.wuhan.gov.cn/jmzx/gwyxx/202611/t20261106_2875651.html).
+Outside these years weekday peaks may overestimate costs on holidays.
+
+For OpenRouter, include the full ID such as `openai/gpt-5.4-mini`. The
+snapshot sets [maximum endpoint rates](https://openrouter.ai/docs/guides/routing/provider-selection#max-price)
+and disallows fixed request fees. Routing can fail if no endpoint fits.
+Clausura charges the [reported `usage.cost`](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
+on ordinary credit-funded requests. A missing or invalid charge or a BYOK
+response yields `cost_unknown`. Configure an explicit rate before using
+BYOK because the upstream provider may bill you separately.
+
+Before sending a request, Clausura reserves credit for a conservative input
+estimate based on serialized bytes, tool definitions and message overhead.
+It limits the response to what fits, up to `max_output_tokens` (default
+16,384 with a USD budget). Workers share reservations. Each reply releases
+unused credit and is charged using the reported input and output tokens.
+A clean final reply may use the exact balance. A request may be declined
+with money left if its estimated input would consume the balance.
+
+`--summary` records `cost_usd` for reported usage in this invocation. Hidden
+tokens, provider pricing rules and in-flight calls can make the actual bill
+exceed the estimate. Use a provider-side spending limit for a hard ceiling.
+An unaffordable request or an overrun gives `cost_cap`. Missing usage or a
+lost response gives `cost_unknown` and stops new model calls. In that case
+`cost_usd` only covers calls with known usage. The usual incomplete-run
+policy applies.
 
 ### `task.max_output_tokens`
 
-**Default: unset (16384 for Anthropic; provider default for others).** Per-response output token cap forwarded to the provider as `max_tokens`. Useful for large multi-finding JSON responses where lower defaults risk truncation (`FinishReason::Length`).
+**Default: unset (16384 for Anthropic; provider default for others).** Per-response output token cap forwarded as `max_tokens` or, for budgeted OpenAI requests, `max_completion_tokens`. Useful for large multi-finding JSON responses where lower defaults risk truncation (`FinishReason::Length`).
 
 Env override: `CLAUSURA_MAX_OUTPUT_TOKENS`.
 
@@ -363,7 +476,7 @@ task:
 
 The incomplete reason is always reported machine-readably: SARIF
 `invocations[0].properties.incompleteReason` (e.g. `context_limit`,
-`iteration_limit`, `token_cap`, `timeout`, `malformed_json`) and, with
+`iteration_limit`, `token_cap`, `cost_cap`, `cost_unknown`, `timeout`, `malformed_json`) and, with
 `--summary <path>`, a standalone summary JSON. A final answer that never
 becomes parseable JSON no longer discards the run: ledger-persisted findings
 are kept and the run is reported `incomplete_reason=malformed_json`.
@@ -386,13 +499,14 @@ normal gating rules.
 | `context_lines` | `20` | `--unified` context per hunk (max 100). |
 | `concurrency` | `1` | Max shards executed concurrently (`CLAUSURA_SHARD_CONCURRENCY` overrides). |
 | `on_shard_incomplete` | `bisect` | `bisect`, `fail`, or `pass`. |
-| `per_shard` | (all unset) | `token_budget`, `max_total_tokens`, `max_iterations`, `timeout_secs` overrides per shard. |
+| `max_total_cost_usd` | unset | Additional USD ceiling for all shards and LLM verification. |
+| `per_shard` | (all unset) | Per-shard `token_budget`, `max_total_tokens`, `max_cost_usd`, `max_iterations` and `timeout_secs`. |
 | `risk_patterns` | `{}` | Extra deterministic pre-scan patterns (tag → regex on added lines). |
 
 Sharded runs always write SARIF and a summary JSON (`<output>.summary.json`,
 or `--summary`) listing per-shard statuses. A shard that never completes marks
-the run `status: incomplete` / `reason: shard_incomplete`, even when partial
-findings also violate a gate. Under `on_shard_incomplete: fail`, exit 2 takes
+the run `status: incomplete` with `reason: shard_incomplete`, `cost_cap` or
+`cost_unknown`, even when partial findings also violate a gate. Under `on_shard_incomplete: fail`, exit 2 takes
 precedence over a gate violation.
 
 → [Sharded audits deep dive](sharding.md)
@@ -492,6 +606,7 @@ clausura snapshot delete --thread <ID>                   Delete all checkpoints 
 | `CLAUSURA_ON_INCOMPLETE` | `task.on_incomplete` | `fail` |
 | `CLAUSURA_TOKEN_BUDGET` | `task.token_budget` | `32000` |
 | `CLAUSURA_MAX_TOTAL_TOKENS` | `task.max_total_tokens` | `200000` |
+| `CLAUSURA_MAX_COST_USD` | `task.max_cost_usd` | `2.50` |
 | `CLAUSURA_MAX_OUTPUT_TOKENS` | `task.max_output_tokens` | `16384` |
 | `CLAUSURA_TEMPERATURE` | `task.temperature` | `0.0` |
 | `CLAUSURA_PROMPT_CACHING` | `task.prompt_caching` | `false` |

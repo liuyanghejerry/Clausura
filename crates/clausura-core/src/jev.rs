@@ -279,6 +279,16 @@ pub async fn verify_findings_with_context(
     workspace: Option<&Path>,
     fallback_provider: Option<Arc<dyn Provider>>,
 ) -> (Vec<Finding>, Option<VerificationSummary>) {
+    verify_with_budget(config, findings, workspace, fallback_provider, None).await
+}
+
+pub(crate) async fn verify_with_budget(
+    config: &VerifyConfig,
+    findings: Vec<Finding>,
+    workspace: Option<&Path>,
+    fallback_provider: Option<Arc<dyn Provider>>,
+    meter: Option<(&crate::provider::UsageCounter, &crate::cost::Budget)>,
+) -> (Vec<Finding>, Option<VerificationSummary>) {
     if !config.enabled || findings.is_empty() {
         return (findings, None);
     }
@@ -342,6 +352,19 @@ pub async fn verify_findings_with_context(
                     "Warning: verify.provider is 'llm' without verify.vendor or fallback provider; skipping findings verification"
                 );
                 return (findings, None);
+            };
+            let judge_provider = match meter {
+                Some((usage, budget)) => {
+                    let judge_budget = config
+                        .vendor
+                        .as_ref()
+                        .map(|vendor| budget.for_vendor(vendor));
+                    usage.track_cost(
+                        judge_provider,
+                        Some(judge_budget.as_ref().unwrap_or(budget)),
+                    )
+                }
+                None => judge_provider,
             };
             Arc::new(LlmJudgeVerifier::new(judge_provider))
         }

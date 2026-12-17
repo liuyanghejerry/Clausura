@@ -66,6 +66,9 @@ impl MarkdownFormatter {
             report.duration_ms as f64 / 1000.0,
         );
 
+        if let Some(cost) = report.cost_usd {
+            let _ = writeln!(out, "Estimated cost for reported usage is USD {cost:.8}.\n");
+        }
         if let Some(ref v) = report.verification {
             let _ = writeln!(
                 out,
@@ -207,6 +210,7 @@ mod tests {
                     evidence: String::new(),
                 },
             ],
+            cost_usd: None,
             token_usage: Usage {
                 input_tokens: 1000,
                 output_tokens: 250,

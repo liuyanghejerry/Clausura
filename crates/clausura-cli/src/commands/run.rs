@@ -198,6 +198,34 @@ pub async fn execute(args: RunArgs) -> i32 {
                 max_output
             );
         }
+        if let Some(cap) = config.task.max_cost_usd {
+            eprintln!("  Run budget: ${cap}");
+        }
+        if let Some(sharding) = config
+            .task
+            .sharding
+            .as_ref()
+            .filter(|s| s.mode != clausura_core::types::ShardingMode::Off)
+        {
+            if let Some(cap) = sharding.max_total_cost_usd {
+                eprintln!("  Sharded run budget: ${cap}");
+            }
+            if let Some(cap) = sharding.per_shard.max_cost_usd {
+                eprintln!("  Per-shard budget: ${cap}");
+            }
+        }
+        // The configuration loader has already validated each active price.
+        match clausura_core::pricing::describe(&config.task) {
+            Ok(lines) => {
+                for line in lines {
+                    eprintln!("  {line}");
+                }
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return 3;
+            }
+        }
         if let Some(max_total) = config.task.max_total_tokens {
             eprintln!("  {} {}", "Max total tokens:".bold(), max_total);
         }
@@ -280,6 +308,9 @@ pub async fn execute(args: RunArgs) -> i32 {
         report.duration_ms,
     );
 
+    if let Some(cost) = report.cost_usd {
+        eprintln!("  Estimated cost (reported usage): ${cost:.8}");
+    }
     if report.status != clausura_core::types::RunStatus::Complete {
         eprintln!(
             "  {} {}{}",

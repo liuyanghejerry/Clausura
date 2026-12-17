@@ -1,6 +1,7 @@
 use crate::context::ContextManager;
+use crate::cost::Budget;
 use crate::eventlog::{EventLog, RunEvent};
-use crate::provider::{is_context_overflow_err, Provider};
+use crate::provider::{is_context_overflow_err, MeteredProvider, Provider};
 use crate::snapshot::SnapshotManager;
 use crate::tools::ToolRegistry;
 use crate::types::{
@@ -93,10 +94,8 @@ async fn recover_findings_json(
                 break;
             }
         };
-        total_usage.input_tokens += retry.usage.input_tokens;
-        total_usage.output_tokens += retry.usage.output_tokens;
-        total_usage.total_tokens += retry.usage.total_tokens;
-        *running_tokens += retry.usage.total_tokens;
+        total_usage.accumulate(&retry.usage);
+        *running_tokens = running_tokens.saturating_add(retry.usage.total_tokens);
         messages.push(Message::new(Role::Assistant, retry.message.content.clone()));
         // Valid JSON alone does not mean the review completed. Do not accept
         // a length-limited, filtered or tool-calling corrective response.
@@ -130,13 +129,33 @@ async fn recover_findings_json(
 
 /// Run the bounded agent loop.
 pub async fn run_agent_loop(config: AgentConfig<'_>) -> Result<AgentResult, ProviderError> {
+    let budget = Budget::new(config.contract)
+        .map_err(ProviderError::BadRequest)?
+        .map(|b| b.shard(0));
+    run_agent_with_budget(config, budget.as_ref()).await
+}
+
+pub(crate) async fn run_agent_with_budget(
+    config: AgentConfig<'_>,
+    budget: Option<&Budget>,
+) -> Result<AgentResult, ProviderError> {
     let timeout = Duration::from_secs(config.contract.timeout_secs);
-    tokio::time::timeout(timeout, run_agent_loop_inner(config))
+    let metered = budget.map(|b| MeteredProvider::new(config.provider, b.clone()));
+    let provider: &dyn Provider = match &metered {
+        Some(p) => p,
+        None => config.provider,
+    };
+    let config = AgentConfig { provider, ..config };
+    tokio::time::timeout(timeout, run_agent_loop_inner(config, budget))
         .await
         .map_err(|_| ProviderError::Timeout("Task timeout exceeded".into()))?
 }
 
-async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, ProviderError> {
+async fn run_agent_loop_inner(
+    config: AgentConfig<'_>,
+    budget: Option<&Budget>,
+) -> Result<AgentResult, ProviderError> {
+    let cost_stop = || budget.and_then(Budget::stopped);
     let start = Instant::now();
     let max_iterations: u32 = config.contract.max_iterations;
     let mut messages = config.initial_messages;
@@ -286,16 +305,22 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
                         break_reason = Some(IncompleteReason::ContextLimit);
                         break;
                     }
+                    Err(_) if cost_stop().is_some() => {
+                        break_reason = cost_stop();
+                        break;
+                    }
                     Err(e2) => return Err(e2),
                 }
+            }
+            Err(_) if cost_stop().is_some() => {
+                break_reason = cost_stop();
+                break;
             }
             Err(e) => return Err(e),
         };
 
-        total_usage.input_tokens += response.usage.input_tokens;
-        total_usage.output_tokens += response.usage.output_tokens;
-        total_usage.total_tokens += response.usage.total_tokens;
-        running_tokens += response.usage.total_tokens;
+        total_usage.accumulate(&response.usage);
+        running_tokens = running_tokens.saturating_add(response.usage.total_tokens);
 
         // Persist any findings in this response to the on-disk ledger so they
         // survive later context truncation/compaction and can be merged back
@@ -310,6 +335,17 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
             }
         }
 
+        // Preserve any findings from an over-budget final response, but do
+        // not dispatch tools or a corrective request after the cap fired.
+        let stop = match response.finish_reason {
+            FinishReason::ToolCalls => budget.and_then(Budget::exhausted),
+            _ => cost_stop(),
+        };
+        if let Some(reason) = stop {
+            messages.push(response.message);
+            break_reason = Some(reason);
+            break;
+        }
         match response.finish_reason {
             FinishReason::Stop => {
                 messages.push(response.message.clone());
@@ -363,6 +399,11 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
                     }
                 };
 
+                // Corrective JSON replies are billed as ordinary calls.
+                if let Some(reason) = cost_stop() {
+                    break_reason = Some(reason);
+                    truncated = true;
+                }
                 // Merge findings submitted via `report_finding` and persisted
                 // earlier in the ledger (which may have been truncated out of
                 // context since) back into the final set.
@@ -595,7 +636,13 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
     // Skipped when the Stop answer already burned its corrective retries
     // (malformed_json) — repeating the recovery would only re-bill the same
     // failure.
-    if findings.is_empty() && break_reason != Some(IncompleteReason::MalformedJson) {
+    if findings.is_empty()
+        && cost_stop().is_none()
+        && !matches!(
+            break_reason,
+            Some(IncompleteReason::MalformedJson | IncompleteReason::CostCap)
+        )
+    {
         match recover_findings_json(
             config.contract,
             config.provider,
@@ -618,6 +665,8 @@ async fn run_agent_loop_inner(config: AgentConfig<'_>) -> Result<AgentResult, Pr
             }
         }
     }
+
+    break_reason = cost_stop().or(break_reason);
 
     // Best-effort merge of incrementally reported and ledger findings for the
     // incomplete path too.
@@ -1143,7 +1192,11 @@ async fn try_compact(
     // Quota guard: never spend the last of max_total_tokens on a summary.
     let input_estimate = cm.count_tokens(&request);
     if let Some(cap) = max_total_tokens {
-        if *running_tokens + input_estimate + max_summary_tokens > cap {
+        if running_tokens
+            .saturating_add(input_estimate)
+            .saturating_add(max_summary_tokens)
+            > cap
+        {
             tracing::debug!(
                 input_estimate,
                 max_summary_tokens,
@@ -1161,10 +1214,8 @@ async fn try_compact(
             if provider.count_tokens(&summary) > max_summary_tokens {
                 summary = truncate_summary_to_budget(provider, &summary, max_summary_tokens);
             }
-            *running_tokens += response.usage.total_tokens;
-            total_usage.input_tokens += response.usage.input_tokens;
-            total_usage.output_tokens += response.usage.output_tokens;
-            total_usage.total_tokens += response.usage.total_tokens;
+            *running_tokens = running_tokens.saturating_add(response.usage.total_tokens);
+            total_usage.accumulate(&response.usage);
             tracing::info!(
                 dropped_messages = dropped.len(),
                 input_tokens = response.usage.input_tokens,
@@ -1721,6 +1772,8 @@ mod tests {
             prompt_template: "Review the code and return findings as JSON.".into(),
             tool_allowlist: vec!["git".into()],
             token_budget: 100000,
+            max_cost_usd: None,
+            pricing: Default::default(),
             max_total_tokens: None,
             max_output_tokens: None,
             temperature: None,

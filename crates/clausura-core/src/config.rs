@@ -94,6 +94,10 @@ struct YamlTaskConfig {
     #[serde(default)]
     max_total_tokens: Option<u64>,
     #[serde(default)]
+    max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pricing: std::collections::BTreeMap<String, crate::types::ModelPrice>,
+    #[serde(default)]
     max_output_tokens: Option<u32>,
     #[serde(default)]
     temperature: Option<f64>,
@@ -160,18 +164,6 @@ struct YamlMcpServerConfig {
     required: bool,
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct YamlShardBudget {
-    #[serde(default)]
-    token_budget: Option<u64>,
-    #[serde(default)]
-    max_total_tokens: Option<u64>,
-    #[serde(default)]
-    max_iterations: Option<u32>,
-    #[serde(default)]
-    timeout_secs: Option<u64>,
-}
-
 #[derive(Debug, Deserialize)]
 struct YamlBlastRadiusConfig {
     #[serde(default = "yaml_default_true")]
@@ -233,7 +225,9 @@ struct YamlShardingConfig {
     #[serde(default = "yaml_default_shard_context_lines")]
     context_lines: u32,
     #[serde(default)]
-    per_shard: YamlShardBudget,
+    per_shard: ShardBudget,
+    #[serde(default)]
+    max_total_cost_usd: Option<f64>,
     #[serde(default)]
     on_shard_incomplete: String,
     #[serde(default)]
@@ -441,6 +435,15 @@ fn validate_yaml(yaml: &YamlConfig) -> Result<(), ConfigError> {
             "task.token_budget must be > 0".into(),
         ));
     }
+    if yaml
+        .task
+        .max_cost_usd
+        .is_some_and(|v| !v.is_finite() || v <= 0.0)
+    {
+        return Err(ConfigError::ValidationError(
+            "task.max_cost_usd must be a finite positive number".into(),
+        ));
+    }
     if yaml.task.max_total_tokens == Some(0) {
         return Err(ConfigError::ValidationError(
             "task.max_total_tokens must be > 0 when set".into(),
@@ -604,6 +607,8 @@ impl Config {
                     tool_allowlist: vec![],
                     token_budget: default_token_budget(),
                     max_total_tokens: None,
+                    max_cost_usd: None,
+                    pricing: Default::default(),
                     max_output_tokens: None,
                     temperature: None,
                     prompt_caching: default_prompt_caching(),
@@ -663,6 +668,21 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .or(cli_token_budget)
             .unwrap_or(yaml_task.token_budget);
+
+        let max_cost_usd = match std::env::var("CLAUSURA_MAX_COST_USD") {
+            Err(std::env::VarError::NotPresent) => yaml_task.max_cost_usd,
+            value => Some(
+                value
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| {
+                        ConfigError::ValidationError(
+                            "CLAUSURA_MAX_COST_USD must be a finite positive number".into(),
+                        )
+                    })?,
+            ),
+        };
 
         let max_total_tokens = std::env::var("CLAUSURA_MAX_TOTAL_TOKENS")
             .ok()
@@ -783,7 +803,7 @@ impl Config {
         };
         let prompt_template = crate::ci::render_template(&prompt_template);
 
-        Ok(Config {
+        let config = Config {
             config_path,
             task: TaskContract {
                 id: format!("task-{}", yaml_task.name.replace(' ', "-")),
@@ -795,6 +815,8 @@ impl Config {
                 tool_allowlist: yaml_task.tool_allowlist,
                 token_budget,
                 max_total_tokens,
+                max_cost_usd,
+                pricing: yaml_task.pricing,
                 max_output_tokens,
                 temperature,
                 prompt_caching,
@@ -863,12 +885,8 @@ impl Config {
                         max_files_per_shard: s.max_files_per_shard,
                         max_splits: s.max_splits,
                         context_lines: s.context_lines,
-                        per_shard: ShardBudget {
-                            token_budget: s.per_shard.token_budget,
-                            max_total_tokens: s.per_shard.max_total_tokens,
-                            max_iterations: s.per_shard.max_iterations,
-                            timeout_secs: s.per_shard.timeout_secs,
-                        },
+                        per_shard: s.per_shard,
+                        max_total_cost_usd: s.max_total_cost_usd,
                         on_shard_incomplete: policy,
                         risk_patterns: s.risk_patterns,
                         concurrency,
@@ -901,7 +919,9 @@ impl Config {
             shard_cache_dir: nonempty_env("CLAUSURA_SHARD_CACHE_DIR").map(PathBuf::from),
             resume,
             log_format,
-        })
+        };
+        crate::cost::validate(&config.task).map_err(ConfigError::ValidationError)?;
+        Ok(config)
     }
 }
 
@@ -1106,6 +1126,7 @@ task:
             std::env::remove_var("CLAUSURA_VENDOR");
             std::env::remove_var("CLAUSURA_TOKEN_BUDGET");
             std::env::remove_var("CLAUSURA_MAX_TOTAL_TOKENS");
+            std::env::remove_var("CLAUSURA_MAX_COST_USD");
             std::env::remove_var("CLAUSURA_TIMEOUT");
             std::env::remove_var("CLAUSURA_AMBIGUITY_POLICY");
             std::env::remove_var("CLAUSURA_ON_INCOMPLETE");
@@ -1781,6 +1802,72 @@ task:
         .unwrap();
         assert!(!config.task.findings_ledger, "env must override default");
         unsafe { std::env::remove_var("CLAUSURA_FINDINGS_LEDGER") };
+    }
+
+    #[test]
+    fn cost_cap_validates_the_resolved_models_and_every_limit() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let load = |content: &str| {
+            let file = write_yaml(content);
+            Config::load(
+                Some(file.path()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                std::env::current_dir().unwrap(),
+                "out.sarif".into(),
+                false,
+                LogFormat::Json,
+            )
+        };
+        let yaml = r#"
+version: "1"
+task:
+  name: cost
+  model: gateway/model
+  pricing:
+    gateway/model: { input_per_million: 0.125, output_per_million: 1.25 }
+  max_cost_usd: 2.0
+  sharding:
+    base: main
+    max_total_cost_usd: 1.5
+    per_shard:
+      max_cost_usd: 0.25
+"#;
+        let task = load(yaml).unwrap().task;
+        assert_eq!(task.max_cost_usd, Some(2.0));
+        let sh = task.sharding.unwrap();
+        assert_eq!(sh.max_total_cost_usd, Some(1.5));
+        assert_eq!(sh.per_shard.max_cost_usd, Some(0.25));
+        for (original, bad) in [
+            ("2.0", "0"),
+            ("1.5", ".nan"),
+            ("0.25", "-1"),
+            ("1.25", ".inf"),
+            ("0.125", "0"),
+            ("model: gateway/model", "model: model"),
+        ] {
+            assert!(load(&yaml.replace(original, bad)).is_err(), "{bad}");
+        }
+        assert!(load(&format!(
+            "{yaml}    contract_summary:\n      model: other\n"
+        ))
+        .is_err());
+        for bad in ["NaN", "inf", "0", "-1", "", "oops"] {
+            std::env::set_var("CLAUSURA_MAX_COST_USD", bad);
+            let result = load(yaml);
+            std::env::remove_var("CLAUSURA_MAX_COST_USD");
+            assert!(result.is_err(), "{bad}");
+        }
+        std::env::set_var("CLAUSURA_MAX_COST_USD", "0.5");
+        let result = load(yaml);
+        std::env::remove_var("CLAUSURA_MAX_COST_USD");
+        assert_eq!(result.unwrap().task.max_cost_usd, Some(0.5));
     }
 
     #[test]

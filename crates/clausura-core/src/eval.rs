@@ -1213,6 +1213,7 @@ mod tests {
             task_id: "task-x".into(),
             exit_code: 0,
             findings: vec![],
+            cost_usd: None,
             token_usage: Usage::default(),
             duration_ms: 100,
             snapshot_id: None,

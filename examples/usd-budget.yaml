@@ -1,0 +1,17 @@
+# Check the selected price with clausura run --config examples/usd-budget.yaml --dry-run
+version: "1"
+task:
+  name: budgeted-review
+  vendor: openai
+  model: gpt-5.4-mini
+  prompt_template: Review the diff for correctness and security issues.
+  max_cost_usd: 0.50
+
+  # Optional tighter limits for large reviews
+  # sharding:
+  #   base: origin/main
+  #   mode: auto
+  #   concurrency: 2
+  #   max_total_cost_usd: 0.40
+  #   per_shard:
+  #     max_cost_usd: 0.15

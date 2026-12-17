@@ -105,6 +105,14 @@ pub struct Usage {
     pub total_tokens: u64,
 }
 
+impl Usage {
+    pub(crate) fn accumulate(&mut self, usage: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
+    }
+}
+
 /// Finding severity
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, PartialOrd)]
 #[serde(rename_all = "snake_case")]
@@ -230,6 +238,10 @@ pub enum IncompleteReason {
     IterationLimit,
     /// The cumulative `max_total_tokens` cap was reached.
     TokenCap,
+    /// Another call could not fit, or a reply exceeded the USD budget.
+    CostCap,
+    /// A possibly billed request could not be priced reliably.
+    CostUnknown,
     /// The model stopped at its own output length limit.
     Length,
     /// The provider's content filter ended the run.
@@ -251,6 +263,8 @@ impl IncompleteReason {
             IncompleteReason::ContextLimit => "context_limit",
             IncompleteReason::IterationLimit => "iteration_limit",
             IncompleteReason::TokenCap => "token_cap",
+            IncompleteReason::CostCap => "cost_cap",
+            IncompleteReason::CostUnknown => "cost_unknown",
             IncompleteReason::Length => "length",
             IncompleteReason::ContentFilter => "content_filter",
             IncompleteReason::Timeout => "timeout",
@@ -318,6 +332,23 @@ impl Default for VendorConfig {
     }
 }
 
+/// Canonical Chat Completions endpoints. Use the same names for the CLI
+/// presets and for matching the effective URL against the offline price list.
+pub(crate) const OPENAI_ENDPOINTS: &[(&str, &str)] = &[
+    ("openai", "https://api.openai.com/v1"),
+    ("deepseek", "https://api.deepseek.com/v1"),
+    ("groq", "https://api.groq.com/openai/v1"),
+    ("openrouter", "https://openrouter.ai/api/v1"),
+    ("mistral", "https://api.mistral.ai/v1"),
+    ("xai", "https://api.x.ai/v1"),
+    ("moonshotai", "https://api.moonshot.ai/v1"),
+    ("zai", "https://api.z.ai/api/paas/v4"),
+    (
+        "google",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+    ),
+];
+
 impl VendorConfig {
     /// Create a VendorConfig from a vendor name string (e.g., "openai", "anthropic", "ollama").
     /// This is used by the config loader to convert YAML/CLI string values into VendorConfig.
@@ -327,24 +358,15 @@ impl VendorConfig {
             "openai" | "openai_compatible" => VendorConfig::openai(),
             "ollama" => VendorConfig::ollama(),
             "anthropic" | "claude" | "anthropic_compatible" => VendorConfig::anthropic(),
-            "deepseek" => VendorConfig {
-                vendor_type: VendorType::OpenAiCompatible,
-                base_url: Some("https://api.deepseek.com/v1".into()),
-                ..Default::default()
-            },
-            "groq" => VendorConfig {
-                vendor_type: VendorType::OpenAiCompatible,
-                base_url: Some("https://api.groq.com/openai/v1".into()),
-                ..Default::default()
-            },
-            "openrouter" => VendorConfig {
-                vendor_type: VendorType::OpenAiCompatible,
-                base_url: Some("https://openrouter.ai/api/v1".into()),
-                ..Default::default()
-            },
             other => VendorConfig {
                 vendor_type: VendorType::OpenAiCompatible,
-                base_url: Some(format!("https://api.{}.com/v1", other)),
+                base_url: Some(
+                    OPENAI_ENDPOINTS
+                        .iter()
+                        .find(|(id, _)| *id == other)
+                        .map(|(_, url)| (*url).to_owned())
+                        .unwrap_or_else(|| format!("https://api.{}.com/v1", other)),
+                ),
                 ..Default::default()
             },
         }
@@ -478,6 +500,9 @@ pub struct ShardBudget {
     pub token_budget: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_tokens: Option<u64>,
+    /// USD cap for this shard, including retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_iterations: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -585,6 +610,9 @@ pub struct ShardingConfig {
     /// Budget overrides applied to each shard's agent run.
     #[serde(default)]
     pub per_shard: ShardBudget,
+    /// Additional run-wide ceiling for sharded reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_cost_usd: Option<f64>,
     /// Policy when a shard ends incomplete. Default `bisect`.
     #[serde(default)]
     pub on_shard_incomplete: ShardIncompletePolicy,
@@ -627,6 +655,7 @@ impl Default for ShardingConfig {
             max_splits: default_max_splits(),
             context_lines: default_shard_context_lines(),
             per_shard: ShardBudget::default(),
+            max_total_cost_usd: None,
             on_shard_incomplete: ShardIncompletePolicy::Bisect,
             risk_patterns: std::collections::BTreeMap::new(),
             concurrency: default_shard_concurrency(),
@@ -812,6 +841,15 @@ pub struct VerificationSummary {
     pub filtered_findings: Vec<FilteredFinding>,
 }
 
+/// Flat USD prices per million tokens, keyed by the exact configured model ID.
+/// Use upper bounds for deployments with tiered pricing or cache write premiums.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+}
+
 /// Task contract — defines what a task does, how it runs, and gating rules
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskContract {
@@ -827,6 +865,12 @@ pub struct TaskContract {
     pub tool_allowlist: Vec<String>,
     /// Context-window budget: drives truncation of the conversation.
     pub token_budget: u64,
+    /// One USD budget shared by the entire invocation, even if auto-sharded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    /// Exact model IDs mapped to the rates for this deployment.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pricing: std::collections::BTreeMap<String, ModelPrice>,
     /// Optional cap on cumulative tokens billed across all LLM calls in one
     /// run. When reached, the agent loop stops and the run is marked
     /// incomplete. `None` means no cap.
@@ -946,6 +990,9 @@ pub struct ExecutionReport {
     pub exit_code: u32,
     pub findings: Vec<Finding>,
     pub token_usage: Usage,
+    /// Sum of priced responses in this invocation. Omitted without a budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<uuid::Uuid>,
@@ -978,6 +1025,10 @@ pub struct CiContext {
 /// Error types for provider operations
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
+    #[error("USD budget cannot accommodate this request")]
+    CostCap,
+    #[error("cannot establish the cost of the provider response")]
+    CostUnknown,
     #[error("Authentication failed: {0}")]
     AuthError(String),
     #[error("Rate limited: {0}")]
@@ -1251,6 +1302,8 @@ mod tests {
             prompt_template: "Review: {{diff}}".into(),
             tool_allowlist: vec![],
             token_budget: 32000,
+            max_cost_usd: None,
+            pricing: Default::default(),
             max_total_tokens: None,
             max_output_tokens: None,
             temperature: None,
@@ -1286,6 +1339,7 @@ mod tests {
             task_id: "task-1".into(),
             exit_code: 0,
             findings: vec![],
+            cost_usd: None,
             token_usage: Usage {
                 input_tokens: 100,
                 output_tokens: 50,
@@ -1320,6 +1374,7 @@ mod tests {
             task_id: "task-2".into(),
             exit_code: 2,
             findings: vec![],
+            cost_usd: None,
             token_usage: Usage::default(),
             duration_ms: 0,
             snapshot_id: None,

@@ -54,6 +54,16 @@ pub async fn extract_contract_deltas(
     max_concurrency: usize,
     timeout_secs: u64,
 ) -> (Vec<ContractDelta>, Usage) {
+    extract_with_budget(provider, shards, max_concurrency, timeout_secs, None).await
+}
+
+pub(crate) async fn extract_with_budget(
+    provider: Arc<dyn Provider>,
+    shards: &[Shard],
+    max_concurrency: usize,
+    timeout_secs: u64,
+    budget: Option<&crate::cost::Budget>,
+) -> (Vec<ContractDelta>, Usage) {
     if shards.len() < 2 {
         return (Vec::new(), Usage::default());
     }
@@ -68,7 +78,13 @@ pub async fn extract_contract_deltas(
             continue;
         }
         let diff_payload = build_pass1_user_prompt(shard);
-        let provider = Arc::clone(&provider);
+        let provider: Arc<dyn Provider> = match budget {
+            Some(b) => Arc::new(crate::provider::MeteredProvider::new(
+                provider.clone(),
+                b.shard(idx),
+            )),
+            None => provider.clone(),
+        };
         let sem = Arc::clone(&sem);
 
         workers.spawn(async move {
@@ -111,9 +127,7 @@ pub async fn extract_contract_deltas(
 
     while let Some(joined) = workers.join_next().await {
         if let Ok((idx, deltas, usage)) = joined {
-            total_usage.input_tokens += usage.input_tokens;
-            total_usage.output_tokens += usage.output_tokens;
-            total_usage.total_tokens += usage.total_tokens;
+            total_usage.accumulate(&usage);
             per_shard.push((idx, deltas));
         }
     }
