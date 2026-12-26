@@ -1,5 +1,5 @@
 use clausura_core::publish::{
-    load_report_from_artifacts, publish_review, PublishOptions, ReviewEventPolicy, ReviewPlatform,
+    load_artifact_report, publish_review, PublishOptions, ReviewEventPolicy, ReviewPlatform,
 };
 use colored::*;
 use std::io::{self, Write};
@@ -94,7 +94,7 @@ pub async fn execute(args: PublishArgs) -> i32 {
         .workspace
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    let report = match load_report_from_artifacts(
+    let loaded = match load_artifact_report(
         args.sarif.as_deref(),
         args.summary.as_deref(),
         Some(&workspace),
@@ -105,6 +105,7 @@ pub async fn execute(args: PublishArgs) -> i32 {
             return 3;
         }
     };
+    let report = loaded.report;
 
     let task_name = args.task_name.unwrap_or_else(|| report.task_id.clone());
 
@@ -121,6 +122,7 @@ pub async fn execute(args: PublishArgs) -> i32 {
         event_policy,
         max_inline_comments: args.max_inline_comments,
         dry_run: args.dry_run,
+        verdict_known: loaded.verdict_known,
     };
 
     match publish_review(&report, &opts).await {

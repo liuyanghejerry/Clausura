@@ -6,7 +6,8 @@ use crate::types::Finding;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
+use std::process::Command;
 
 /// Record of one finding suppressed by an inline `clausura-ignore:` directive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,6 +69,75 @@ fn strip_outer_code_fence(text: &str) -> &str {
     }
 }
 
+/// Sanitize a workspace-relative path into clean forward-slash segments,
+/// returning `None` if it is empty, absolute, or contains `..` traversal.
+pub fn normalize_relative_repo_path(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() {
+                    return None;
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Read source file lines either from the working tree (`staged_only = false`,
+/// sandbox-checked inside `canonical_root`) or directly from the Git index
+/// (`staged_only = true`, via `git show :<rel>`).
+///
+/// In `staged_only` mode, unstaged working-tree edits, unstaged `clausura-ignore`
+/// comments, and untracked files are never read.
+pub fn read_source_lines_with_mode(
+    workspace: &Path,
+    canonical_root: &Path,
+    raw_path: &str,
+    staged_only: bool,
+) -> Option<Vec<String>> {
+    let rel = normalize_relative_repo_path(raw_path)?;
+    if staged_only {
+        let spec = format!(":{rel}");
+        let out = Command::new("git")
+            .current_dir(workspace)
+            .args(["show", &spec])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let content = String::from_utf8(out.stdout).ok()?;
+        Some(content.lines().map(str::to_string).collect())
+    } else {
+        let full = canonical_root.join(&rel);
+        let canon = full.canonicalize().ok()?;
+        if !canon.starts_with(canonical_root) {
+            return None;
+        }
+        let content = fs::read_to_string(canon).ok()?;
+        Some(content.lines().map(str::to_string).collect())
+    }
+}
+
 /// Validate and sanitize `finding.suggestion` against workspace source files.
 ///
 /// Clears `finding.suggestion = None` (keeping the finding itself intact for
@@ -78,6 +148,17 @@ fn strip_outer_code_fence(text: &str) -> &str {
 /// - the suggestion text is empty/whitespace-only or identical to the existing
 ///   lines `line_start..=line_end` (no-op edit).
 pub fn sanitize_finding_suggestions(workspace: &Path, findings: &mut [Finding]) {
+    sanitize_finding_suggestions_with_mode(workspace, findings, false);
+}
+
+/// Mode-aware variant of [`sanitize_finding_suggestions`]: when `staged_only`
+/// is `true`, line bounds and no-op checks validate against the staged Git
+/// index (`git show :<path>`) rather than the working tree.
+pub fn sanitize_finding_suggestions_with_mode(
+    workspace: &Path,
+    findings: &mut [Finding],
+    staged_only: bool,
+) {
     let canonical_root = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
@@ -110,15 +191,9 @@ pub fn sanitize_finding_suggestions(workspace: &Path, findings: &mut [Finding]) 
             continue;
         }
 
-        let rel = loc.file.trim().trim_start_matches("./").replace('\\', "/");
-        let lines_opt = file_cache.entry(rel.clone()).or_insert_with(|| {
-            let full = canonical_root.join(&rel);
-            let canon = full.canonicalize().ok()?;
-            if !canon.starts_with(&canonical_root) {
-                return None;
-            }
-            let content = fs::read_to_string(canon).ok()?;
-            Some(content.lines().map(str::to_string).collect())
+        let cache_key = loc.file.trim().trim_start_matches("./").replace('\\', "/");
+        let lines_opt = file_cache.entry(cache_key).or_insert_with(|| {
+            read_source_lines_with_mode(workspace, &canonical_root, &loc.file, staged_only)
         });
 
         let Some(lines) = lines_opt else {
@@ -166,6 +241,18 @@ pub fn apply_inline_suppressions(
     workspace: &Path,
     findings: Vec<Finding>,
 ) -> (Vec<Finding>, Vec<SuppressedFinding>) {
+    apply_inline_suppressions_with_mode(workspace, findings, false)
+}
+
+/// Mode-aware variant of [`apply_inline_suppressions`]: when `staged_only` is
+/// `true`, suppression directives are read strictly from the staged Git index
+/// (`:<path>`) so unstaged `clausura-ignore:` edits in the working tree cannot
+/// hide a staged vulnerability during pre-commit checks.
+pub fn apply_inline_suppressions_with_mode(
+    workspace: &Path,
+    findings: Vec<Finding>,
+    staged_only: bool,
+) -> (Vec<Finding>, Vec<SuppressedFinding>) {
     let canonical_root = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
@@ -183,15 +270,9 @@ pub fn apply_inline_suppressions(
             continue;
         }
 
-        let rel = loc.file.trim().trim_start_matches("./").replace('\\', "/");
-        let lines_opt = file_cache.entry(rel.clone()).or_insert_with(|| {
-            let full = canonical_root.join(&rel);
-            let canon = full.canonicalize().ok()?;
-            if !canon.starts_with(&canonical_root) {
-                return None;
-            }
-            let content = fs::read_to_string(canon).ok()?;
-            Some(content.lines().map(str::to_string).collect())
+        let cache_key = loc.file.trim().trim_start_matches("./").replace('\\', "/");
+        let lines_opt = file_cache.entry(cache_key).or_insert_with(|| {
+            read_source_lines_with_mode(workspace, &canonical_root, &loc.file, staged_only)
         });
 
         let Some(lines) = lines_opt else {
@@ -532,5 +613,68 @@ let real = \"sk-live-secret\";
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].location.as_ref().unwrap().line_start, 40);
         assert_eq!(remaining[1].rule_id, "xss");
+    }
+
+    #[test]
+    fn test_staged_mode_ignores_unstaged_suppression_and_validates_staged_lines() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        fs::create_dir_all(root.join("src")).unwrap();
+        // Stage vulnerable 2-line file WITHOUT suppression.
+        fs::write(
+            root.join("src/app.rs"),
+            "fn run(x: &str) {\n    exec_sql(x);\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("git")
+            .current_dir(root)
+            .args(["add", "src/app.rs"])
+            .status()
+            .unwrap()
+            .success());
+
+        // Now add an UNSTAGED `clausura-ignore:` and shift line numbers in the worktree!
+        fs::write(
+            root.join("src/app.rs"),
+            "// extra line 1\n// extra line 2\nfn run(x: &str) {\n    // clausura-ignore: sql-injection -- unstaged!\n    exec_sql(x); // clausura-ignore: sql-injection\n}\n",
+        )
+        .unwrap();
+        // Also place an unstaged directive on line 2 of worktree so naive line-2 read would suppress!
+        fs::write(
+            root.join("src/app.rs"),
+            "fn run(x: &str) {\n    exec_sql(x); // clausura-ignore: sql-injection -- UNSTAGED\n}\n",
+        )
+        .unwrap();
+
+        let mut f = mk_finding("sql-injection", "src/app.rs", 2, "exec_sql(x)");
+        f.suggestion = Some("    exec_param(x);".into());
+
+        // Working-tree mode sees the unstaged suppression:
+        let (wt_kept, wt_sup) = apply_inline_suppressions_with_mode(root, vec![f.clone()], false);
+        assert_eq!(wt_kept.len(), 0);
+        assert_eq!(wt_sup.len(), 1);
+
+        // Staged mode reads `:src/app.rs` from Git index: unstaged suppression is ignored!
+        let mut staged_findings = vec![f];
+        sanitize_finding_suggestions_with_mode(root, &mut staged_findings, true);
+        assert_eq!(
+            staged_findings[0].suggestion.as_deref(),
+            Some("    exec_param(x);")
+        );
+        let (st_kept, st_sup) = apply_inline_suppressions_with_mode(root, staged_findings, true);
+        assert_eq!(st_kept.len(), 1);
+        assert_eq!(st_sup.len(), 0);
     }
 }

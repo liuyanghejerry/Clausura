@@ -177,6 +177,10 @@ pub struct PublishOptions {
     pub max_inline_comments: usize,
     /// Prepare and classify all comments locally without making HTTP calls.
     pub dry_run: bool,
+    /// Whether the report carries an authoritative gate verdict (`exit_code`).
+    /// False only when publishing a bare external/legacy SARIF without `--summary`
+    /// and without `runs[0].properties.clausura.exitCode`.
+    pub verdict_known: bool,
 }
 
 impl Default for PublishOptions {
@@ -194,6 +198,7 @@ impl Default for PublishOptions {
             event_policy: ReviewEventPolicy::Comment,
             max_inline_comments: 30,
             dry_run: false,
+            verdict_known: true,
         }
     }
 }
@@ -222,10 +227,20 @@ pub struct HunkRange {
     pub new_end: u32,
 }
 
-/// Maps normalized workspace-relative file paths to commentable new-file hunk ranges.
+#[derive(Debug, Clone, Default)]
+struct FileDiffInfo {
+    old_path: String,
+    hunks: Vec<HunkRange>,
+    /// Maps 1-indexed `new_line` -> 1-indexed `old_line` for unchanged context
+    /// lines (`' '`) inside diff hunks. Added lines (`'+'`) are omitted.
+    context_old_lines: HashMap<u32, u32>,
+}
+
+/// Maps normalized workspace-relative file paths to commentable new-file hunk
+/// ranges, original `old_path` (for renames), and context-line `old_line` coordinates.
 #[derive(Debug, Clone, Default)]
 pub struct DiffLineMap {
-    files: HashMap<String, Vec<HunkRange>>,
+    files: HashMap<String, FileDiffInfo>,
 }
 
 /// How an inline finding maps onto the PR/MR diff hunks.
@@ -245,14 +260,75 @@ pub enum InlineAnchor {
 }
 
 impl DiffLineMap {
-    /// Parse a unified diff (`git diff`) into per-file new-side hunk line ranges.
+    /// Parse a unified diff (`git diff`) into per-file new-side hunk line ranges,
+    /// preserving `old_path` across renames and `(old_line, new_line)` pairs for
+    /// unchanged context lines required by GitLab MR Discussions.
     pub fn from_unified_diff(diff: &str) -> Self {
-        let mut files: HashMap<String, Vec<HunkRange>> = HashMap::new();
+        let mut files: HashMap<String, FileDiffInfo> = HashMap::new();
         let mut current_file: Option<String> = None;
+        let mut pending_old_path: Option<String> = None;
+        let mut cur_old: u32 = 0;
+        let mut cur_new: u32 = 0;
+        let mut rem_old: u32 = 0;
+        let mut rem_new: u32 = 0;
 
         for line in diff.lines() {
+            if rem_old > 0 || rem_new > 0 {
+                if let Some(rest) = line.strip_prefix('\\') {
+                    let _ = rest;
+                    continue;
+                }
+                if line.starts_with('+') && rem_new > 0 {
+                    cur_new += 1;
+                    rem_new -= 1;
+                    continue;
+                }
+                if line.starts_with('-') && rem_old > 0 {
+                    cur_old += 1;
+                    rem_old -= 1;
+                    continue;
+                }
+                if line.starts_with(' ') && rem_old > 0 && rem_new > 0 {
+                    if let Some(ref file) = current_file {
+                        if let Some(info) = files.get_mut(file) {
+                            info.context_old_lines.insert(cur_new, cur_old);
+                        }
+                    }
+                    cur_old += 1;
+                    cur_new += 1;
+                    rem_old -= 1;
+                    rem_new -= 1;
+                    continue;
+                }
+                // Unexpected termination of hunk body; fall through to header checks.
+                rem_old = 0;
+                rem_new = 0;
+            }
+
             if let Some(rest) = line.strip_prefix("diff --git ") {
-                current_file = parse_diff_git_new_path(rest);
+                let (old_opt, new_opt) = parse_diff_git_paths(rest);
+                pending_old_path = old_opt;
+                current_file = new_opt;
+                if let Some(ref new_p) = current_file {
+                    let old_p = pending_old_path.clone().unwrap_or_else(|| new_p.clone());
+                    files
+                        .entry(new_p.clone())
+                        .and_modify(|info| info.old_path = old_p.clone())
+                        .or_insert_with(|| FileDiffInfo {
+                            old_path: old_p,
+                            ..Default::default()
+                        });
+                }
+                continue;
+            }
+            if let Some(minus_path) = line.strip_prefix("--- ") {
+                let trimmed = minus_path.trim();
+                if trimmed == "/dev/null" {
+                    pending_old_path = None;
+                } else {
+                    let clean = trimmed.strip_prefix("a/").unwrap_or(trimmed);
+                    pending_old_path = Some(normalize_repo_path(clean));
+                }
                 continue;
             }
             if let Some(plus_path) = line.strip_prefix("+++ ") {
@@ -262,13 +338,42 @@ impl DiffLineMap {
                     current_file = None;
                 } else {
                     let clean = trimmed.strip_prefix("b/").unwrap_or(trimmed);
-                    current_file = Some(normalize_repo_path(clean));
+                    let new_p = normalize_repo_path(clean);
+                    let old_p = pending_old_path.clone().unwrap_or_else(|| new_p.clone());
+                    files
+                        .entry(new_p.clone())
+                        .and_modify(|info| info.old_path = old_p.clone())
+                        .or_insert_with(|| FileDiffInfo {
+                            old_path: old_p,
+                            ..Default::default()
+                        });
+                    current_file = Some(new_p);
                 }
                 continue;
             }
             if line.starts_with("@@ ") {
-                if let (Some(ref file), Some(range)) = (&current_file, parse_hunk_new_range(line)) {
-                    files.entry(file.clone()).or_default().push(range);
+                if let (Some(ref file), Some((old_s, old_c, new_s, new_c))) =
+                    (&current_file, parse_hunk_coords(line))
+                {
+                    if new_c > 0 && new_s > 0 {
+                        let range = HunkRange {
+                            new_start: new_s,
+                            new_end: new_s.saturating_add(new_c - 1),
+                        };
+                        let old_p = pending_old_path.clone().unwrap_or_else(|| file.clone());
+                        files
+                            .entry(file.clone())
+                            .or_insert_with(|| FileDiffInfo {
+                                old_path: old_p,
+                                ..Default::default()
+                            })
+                            .hunks
+                            .push(range);
+                    }
+                    cur_old = old_s;
+                    cur_new = new_s;
+                    rem_old = old_c;
+                    rem_new = new_c;
                 }
             }
         }
@@ -280,6 +385,20 @@ impl DiffLineMap {
         self.files.is_empty()
     }
 
+    /// Return `(old_path, Option<old_line>)` for a GitLab MR Discussion position
+    /// at `new_line` in `file`. `old_line` is `Some` for unchanged context lines
+    /// and `None` for newly added (`+`) lines.
+    pub fn gitlab_position(&self, file: &str, new_line: u32) -> (String, Option<u32>) {
+        let norm = normalize_repo_path(file);
+        match self.files.get(&norm) {
+            Some(info) => (
+                info.old_path.clone(),
+                info.context_old_lines.get(&new_line).copied(),
+            ),
+            None => (norm, None),
+        }
+    }
+
     /// Determine whether and how `[line_start..=line_end]` in `file` can be
     /// anchored as an inline diff review comment on the `RIGHT` side.
     pub fn classify(&self, file: &str, line_start: u32, line_end: u32) -> Option<InlineAnchor> {
@@ -288,7 +407,7 @@ impl DiffLineMap {
         }
         let end = line_end.max(line_start);
         let norm = normalize_repo_path(file);
-        let hunks = self.files.get(&norm)?;
+        let hunks = &self.files.get(&norm)?.hunks;
 
         // Prefer a hunk containing the full [line_start..=end] span.
         if hunks
@@ -321,31 +440,36 @@ fn normalize_repo_path(path: &str) -> String {
         .replace('\\', "/")
 }
 
-fn parse_diff_git_new_path(rest: &str) -> Option<String> {
+fn parse_diff_git_paths(rest: &str) -> (Option<String>, Option<String>) {
     // Format: `a/foo/bar.rs b/foo/bar.rs`
-    let (_, b_part) = rest.rsplit_once(" b/")?;
-    Some(normalize_repo_path(b_part.trim_matches('"')))
+    let Some((a_part, b_part)) = rest.rsplit_once(" b/") else {
+        return (None, None);
+    };
+    let a_trimmed = a_part.trim().trim_matches('"');
+    let a_clean = a_trimmed.strip_prefix("a/").unwrap_or(a_trimmed);
+    let old_p = (!a_clean.is_empty()).then(|| normalize_repo_path(a_clean));
+    let new_p = Some(normalize_repo_path(b_part.trim().trim_matches('"')));
+    (old_p, new_p)
 }
 
-fn parse_hunk_new_range(header: &str) -> Option<HunkRange> {
+fn parse_hunk_coords(header: &str) -> Option<(u32, u32, u32, u32)> {
     // Format: `@@ -old_start[,old_count] +new_start[,new_count] @@ ...`
     let after_at = header.strip_prefix("@@ ")?;
     let (coords, _) = after_at.split_once(" @@")?;
+    let minus_part = coords.split_whitespace().find(|t| t.starts_with('-'))?;
     let plus_part = coords.split_whitespace().find(|t| t.starts_with('+'))?;
-    let nums = &plus_part[1..];
-    let (start_s, count_s) = match nums.split_once(',') {
-        Some((s, c)) => (s, c),
-        None => (nums, "1"),
+
+    let parse_pair = |spec: &str| -> Option<(u32, u32)> {
+        let (s, c) = match spec.split_once(',') {
+            Some((s, c)) => (s, c),
+            None => (spec, "1"),
+        };
+        Some((s.parse().ok()?, c.parse().ok()?))
     };
-    let start: u32 = start_s.parse().ok()?;
-    let count: u32 = count_s.parse().ok()?;
-    if count == 0 || start == 0 {
-        return None;
-    }
-    Some(HunkRange {
-        new_start: start,
-        new_end: start.saturating_add(count - 1),
-    })
+
+    let (old_s, old_c) = parse_pair(&minus_part[1..])?;
+    let (new_s, new_c) = parse_pair(&plus_part[1..])?;
+    Some((old_s, old_c, new_s, new_c))
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +500,14 @@ struct SavedSummaryJson {
     verification: Option<VerificationSummary>,
 }
 
+/// Reconstructed report from saved `--sarif` / `--summary` artifacts, along
+/// with whether an authoritative gate verdict (`exit_code`) was recorded.
+#[derive(Debug, Clone)]
+pub struct LoadedArtifactReport {
+    pub report: ExecutionReport,
+    pub verdict_known: bool,
+}
+
 /// Reconstruct an [`ExecutionReport`] from `--summary` JSON and/or `--sarif`
 /// output files on disk so `clausura publish` can run as a decoupled step.
 pub fn load_report_from_artifacts(
@@ -383,6 +515,16 @@ pub fn load_report_from_artifacts(
     summary_path: Option<&Path>,
     workspace: Option<&Path>,
 ) -> Result<ExecutionReport, String> {
+    load_artifact_report(sarif_path, summary_path, workspace).map(|loaded| loaded.report)
+}
+
+/// Reconstruct an [`ExecutionReport`] plus authoritative verdict provenance
+/// from `--summary` JSON and/or `--sarif` files.
+pub fn load_artifact_report(
+    sarif_path: Option<&Path>,
+    summary_path: Option<&Path>,
+    workspace: Option<&Path>,
+) -> Result<LoadedArtifactReport, String> {
     if sarif_path.is_none() && summary_path.is_none() {
         return Err("At least one of --sarif or --summary must be provided".into());
     }
@@ -403,14 +545,23 @@ pub fn load_report_from_artifacts(
         Some(p) => {
             let raw = std::fs::read_to_string(p)
                 .map_err(|e| format!("Failed to read SARIF file {}: {e}", p.display()))?;
-            Some(SarifFormatter::parse_report(&raw)?)
+            Some(SarifFormatter::parse_full_report(&raw)?)
         }
         None => None,
     };
 
+    if let Some(ref s) = saved_summary {
+        if s.findings.is_none() && sarif_parsed.is_none() {
+            return Err(
+                "Summary JSON does not include a `findings` array (legacy summary format); pass `--sarif <PATH>` as well"
+                    .into(),
+            );
+        }
+    }
+
     let mut findings = match (&saved_summary, &sarif_parsed) {
         (Some(s), _) if s.findings.is_some() => s.findings.clone().unwrap_or_default(),
-        (_, Some((f, _, _))) => f.clone(),
+        (_, Some(parsed)) => parsed.findings.clone(),
         _ => Vec::new(),
     };
 
@@ -422,7 +573,7 @@ pub fn load_report_from_artifacts(
         .as_ref()
         .and_then(|s| s.status)
         .unwrap_or_else(|| {
-            if sarif_parsed.as_ref().is_some_and(|(_, inc, _)| *inc) {
+            if sarif_parsed.as_ref().is_some_and(|p| p.incomplete) {
                 RunStatus::Incomplete
             } else {
                 RunStatus::Complete
@@ -432,19 +583,35 @@ pub fn load_report_from_artifacts(
     let reason_str = saved_summary
         .as_ref()
         .and_then(|s| s.reason.clone())
-        .or_else(|| sarif_parsed.and_then(|(_, _, r)| r));
+        .or_else(|| {
+            sarif_parsed
+                .as_ref()
+                .and_then(|p| p.incomplete_reason.clone())
+        });
     let incomplete_reason = reason_str.as_deref().and_then(parse_incomplete_reason);
 
-    let exit_code = saved_summary
+    let recorded_exit_code = saved_summary
         .as_ref()
         .and_then(|s| s.exit_code)
-        .unwrap_or_else(|| match status {
-            RunStatus::Incomplete | RunStatus::Error => 2,
-            RunStatus::Complete if findings.iter().any(|f| f.severity >= Severity::Error) => 1,
-            RunStatus::Complete => 0,
-        });
+        .or_else(|| sarif_parsed.as_ref().and_then(|p| p.exit_code));
 
-    Ok(ExecutionReport {
+    let (exit_code, verdict_known) = match recorded_exit_code {
+        Some(code) => (code, true),
+        None => match status {
+            RunStatus::Incomplete | RunStatus::Error => (2, true),
+            // Never guess gate pass/fail from finding severities when neither
+            // `--summary` nor SARIF `properties.clausura.exitCode` is present.
+            RunStatus::Complete => (0, false),
+        },
+    };
+
+    let violations = match &saved_summary {
+        Some(s) if !s.violations.is_empty() || s.exit_code.is_some() => s.violations.clone(),
+        _ => sarif_parsed.map(|p| p.violations).unwrap_or_default(),
+    };
+    let verification = saved_summary.as_ref().and_then(|s| s.verification.clone());
+
+    let report = ExecutionReport {
         task_id: saved_summary
             .as_ref()
             .filter(|s| !s.task_id.is_empty())
@@ -460,28 +627,16 @@ pub fn load_report_from_artifacts(
         duration_ms: saved_summary.as_ref().map(|s| s.duration_ms).unwrap_or(0),
         snapshot_id: None,
         errors: Vec::new(),
-        violations: saved_summary.map(|s| s.violations).unwrap_or_default(),
+        violations,
         status,
         incomplete_reason,
-        verification: None,
-    }
-    .with_verification(summary_path.and_then(|p| {
-        std::fs::read_to_string(p)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<SavedSummaryJson>(&raw).ok())
-            .and_then(|s| s.verification)
-    })))
-}
+        verification,
+    };
 
-trait WithVerification {
-    fn with_verification(self, v: Option<VerificationSummary>) -> Self;
-}
-
-impl WithVerification for ExecutionReport {
-    fn with_verification(mut self, v: Option<VerificationSummary>) -> Self {
-        self.verification = v;
-        self
-    }
+    Ok(LoadedArtifactReport {
+        report,
+        verdict_known,
+    })
 }
 
 fn parse_incomplete_reason(code: &str) -> Option<IncompleteReason> {
@@ -668,38 +823,65 @@ pub fn render_overview_comment(
     resolved_stale: usize,
     fallback_findings: &[&Finding],
 ) -> String {
+    render_overview_comment_with_verdict(
+        report,
+        task_name,
+        posted_inline,
+        skipped_existing,
+        resolved_stale,
+        fallback_findings,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_overview_comment_with_verdict(
+    report: &ExecutionReport,
+    task_name: &str,
+    posted_inline: usize,
+    skipped_existing: usize,
+    resolved_stale: usize,
+    fallback_findings: &[&Finding],
+    verdict_known: bool,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{PR_COMMENT_MARKER}");
 
-    let (verdict_label, status_text) = match report.status {
-        RunStatus::Incomplete => {
-            let gate_failed = report.exit_code == 1
-                || report
-                    .violations
-                    .iter()
-                    .any(|v| v.action == GateAction::Fail);
-            if gate_failed {
-                ("Review incomplete · Gate violated", "incomplete")
-            } else {
-                ("Review incomplete", "incomplete")
-            }
-        }
-        RunStatus::Complete if report.exit_code == 1 => ("Gate violated", "complete"),
-        RunStatus::Complete => ("Passed", "complete"),
-        RunStatus::Error if report.exit_code == 3 => ("Invalid configuration", "error"),
-        RunStatus::Error => ("Runtime error", "error"),
-    };
-
     let _ = writeln!(out, "### Clausura Review — {task_name}\n");
-    let _ = writeln!(
-        out,
-        "**{verdict_label}** (exit code {}, status: `{status_text}`{}).\n",
-        report.exit_code,
-        report
-            .incomplete_reason
-            .map(|r| format!(", reason: `{}`", r.as_str()))
-            .unwrap_or_default()
-    );
+    if !verdict_known && report.status == RunStatus::Complete {
+        let _ = writeln!(
+            out,
+            "**Review completed** (status: `complete`, gate verdict not recorded in artifact).\n"
+        );
+    } else {
+        let (verdict_label, status_text) = match report.status {
+            RunStatus::Incomplete => {
+                let gate_failed = report.exit_code == 1
+                    || report
+                        .violations
+                        .iter()
+                        .any(|v| v.action == GateAction::Fail);
+                if gate_failed {
+                    ("Review incomplete · Gate violated", "incomplete")
+                } else {
+                    ("Review incomplete", "incomplete")
+                }
+            }
+            RunStatus::Complete if report.exit_code == 1 => ("Gate violated", "complete"),
+            RunStatus::Complete => ("Passed", "complete"),
+            RunStatus::Error if report.exit_code == 3 => ("Invalid configuration", "error"),
+            RunStatus::Error => ("Runtime error", "error"),
+        };
+        let _ = writeln!(
+            out,
+            "**{verdict_label}** (exit code {}, status: `{status_text}`{}).\n",
+            report.exit_code,
+            report
+                .incomplete_reason
+                .map(|r| format!(", reason: `{}`", r.as_str()))
+                .unwrap_or_default()
+        );
+    }
 
     let errors_n = report
         .findings
@@ -904,6 +1086,13 @@ pub async fn publish_review(
     report: &ExecutionReport,
     opts: &PublishOptions,
 ) -> Result<PublishOutcome, String> {
+    if !opts.verdict_known && opts.event_policy != ReviewEventPolicy::Comment {
+        return Err(
+            "Gate verdict is absent from this SARIF artifact; pass `--summary <PATH>` (or a Clausura SARIF with gate metadata) to use `--review-event auto|request-changes|approve`"
+                .into(),
+        );
+    }
+
     let platform = if opts.dry_run && opts.platform == ReviewPlatform::Auto {
         opts.platform.resolve().unwrap_or(ResolvedPlatform::GitHub)
     } else {
@@ -926,13 +1115,14 @@ pub async fn publish_review(
             &empty,
             opts.max_inline_comments,
         );
-        let overview = render_overview_comment(
+        let overview = render_overview_comment_with_verdict(
             report,
             &opts.task_name,
             to_post.len(),
             skipped_existing,
             0,
             &fallback,
+            opts.verdict_known,
         );
         return Ok(PublishOutcome {
             platform: Some(platform),
@@ -968,6 +1158,8 @@ struct GitHubEnv {
     repo: String,
     pr_number: u64,
     token: String,
+    /// Commit SHA explicitly pinned by `--commit` or CI environment.
+    pinned_head_sha: Option<String>,
     head_sha: Option<String>,
     base_sha: Option<String>,
 }
@@ -1033,11 +1225,14 @@ fn resolve_github_env(opts: &PublishOptions) -> Result<GitHubEnv, String> {
         .trim_end_matches('/')
         .to_string();
 
-    let head_sha = opts
+    let pinned_head_sha = opts
         .commit_sha
         .clone()
         .or(event_head)
         .or_else(|| std::env::var("GITHUB_SHA").ok())
+        .filter(|s| !s.trim().is_empty());
+    let head_sha = pinned_head_sha
+        .clone()
         .or_else(|| local_git_head_sha(&opts.workspace));
 
     let base_sha = opts.base_ref.clone().or(event_base);
@@ -1047,6 +1242,7 @@ fn resolve_github_env(opts: &PublishOptions) -> Result<GitHubEnv, String> {
         repo,
         pr_number,
         token,
+        pinned_head_sha,
         head_sha,
         base_sha,
     })
@@ -1068,31 +1264,42 @@ async fn publish_github(
     let mut env = resolve_github_env(opts)?;
     let pr_url = format!("{}/repos/{}/pulls/{}", env.api_url, env.repo, env.pr_number);
 
-    // 1. Fetch PR metadata if head_sha is unknown, and fetch GitHub's canonical PR diff.
-    if env.head_sha.is_none() || env.base_sha.is_none() {
-        if let Ok(resp) = client
-            .get(&pr_url)
-            .bearer_auth(&env.token)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    if env.head_sha.is_none() {
-                        env.head_sha = val
-                            .get("head")
-                            .and_then(|h| h.get("sha"))
-                            .and_then(|s| s.as_str())
-                            .map(str::to_string);
+    // 1. Fetch PR metadata to verify the PR head has not advanced past the reviewed
+    //    commit (preventing stale runs from overwriting newer reviews or resolving newer threads)
+    //    and fill any missing head/base SHAs.
+    if let Ok(resp) = client
+        .get(&pr_url)
+        .bearer_auth(&env.token)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(remote_head) = val
+                    .get("head")
+                    .and_then(|h| h.get("sha"))
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(ref expected) = env.pinned_head_sha {
+                        if expected != remote_head {
+                            return Err(format!(
+                                "Pull request #{} head moved from reviewed commit {} to {}; aborting stale review publication",
+                                env.pr_number, expected, remote_head
+                            ));
+                        }
                     }
-                    if env.base_sha.is_none() {
-                        env.base_sha = val
-                            .get("base")
-                            .and_then(|b| b.get("sha"))
-                            .and_then(|s| s.as_str())
-                            .map(str::to_string);
+                    if env.head_sha.is_none() || env.pinned_head_sha.is_none() {
+                        env.head_sha = Some(remote_head.to_string());
                     }
+                }
+                if env.base_sha.is_none() {
+                    env.base_sha = val
+                        .get("base")
+                        .and_then(|b| b.get("sha"))
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string);
                 }
             }
         }
@@ -1224,13 +1431,14 @@ async fn publish_github(
     }
 
     // 6. Upsert the top-level overview comment (`<!-- clausura-review -->`).
-    let overview_md = render_overview_comment(
+    let overview_md = render_overview_comment_with_verdict(
         report,
         &opts.task_name,
         posted_inline,
         skipped_existing,
         resolved_stale,
         &fallback,
+        opts.verdict_known,
     );
     let (updated_overview, created_overview) =
         upsert_github_overview_comment(client, &env, &overview_md).await?;
@@ -1307,13 +1515,21 @@ async fn submit_github_pr_review(
         env.api_url, env.repo, env.pr_number
     );
     let build_payload = |ev: &str| {
+        let review_body = match (ev, comments.len()) {
+            ("REQUEST_CHANGES", 0) => "Clausura gating rules were violated.".to_string(),
+            ("REQUEST_CHANGES", n) => {
+                format!("Clausura gating rules were violated ({n} inline finding(s)).")
+            }
+            ("APPROVE", 0) => "Clausura review passed.".to_string(),
+            ("APPROVE", n) => format!("Clausura review passed ({n} inline note(s))."),
+            (_, 0) => "Clausura review completed.".to_string(),
+            (_, n) => format!("Clausura reported {n} inline finding(s)."),
+        };
         let mut payload = serde_json::json!({
+            "body": review_body,
             "event": ev,
             "comments": comments,
         });
-        if ev == "REQUEST_CHANGES" && comments.is_empty() {
-            payload["body"] = serde_json::json!("Clausura gating rules were violated.");
-        }
         if let Some(ref sha) = env.head_sha {
             payload["commit_id"] = serde_json::json!(sha);
         }
@@ -1451,6 +1667,8 @@ struct GitLabEnv {
     project_encoded: String,
     mr_iid: u64,
     token: String,
+    /// Commit SHA explicitly pinned by `--commit` or `CI_COMMIT_SHA`.
+    pinned_head_sha: Option<String>,
     base_sha: Option<String>,
     start_sha: Option<String>,
     head_sha: Option<String>,
@@ -1513,10 +1731,13 @@ fn resolve_gitlab_env(opts: &PublishOptions) -> Result<GitLabEnv, String> {
         .trim_end_matches('/')
         .to_string();
 
-    let head_sha = opts
+    let pinned_head_sha = opts
         .commit_sha
         .clone()
         .or_else(|| std::env::var("CI_COMMIT_SHA").ok())
+        .filter(|s| !s.trim().is_empty());
+    let head_sha = pinned_head_sha
+        .clone()
         .or_else(|| local_git_head_sha(&opts.workspace));
     let base_sha = opts
         .base_ref
@@ -1531,6 +1752,7 @@ fn resolve_gitlab_env(opts: &PublishOptions) -> Result<GitLabEnv, String> {
         project_encoded: url_encode_project(&project),
         mr_iid,
         token,
+        pinned_head_sha,
         base_sha,
         start_sha,
         head_sha,
@@ -1566,14 +1788,26 @@ async fn publish_gitlab(
         if resp.status().is_success() {
             if let Ok(val) = resp.json::<serde_json::Value>().await {
                 if let Some(refs) = val.get("diff_refs") {
+                    if let Some(remote_head) = refs
+                        .get("head_sha")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(ref expected) = env.pinned_head_sha {
+                            if expected != remote_head {
+                                return Err(format!(
+                                    "Merge request !{} head moved from reviewed commit {} to {}; aborting stale review publication",
+                                    env.mr_iid, expected, remote_head
+                                ));
+                            }
+                        }
+                        env.head_sha = Some(remote_head.to_string());
+                    }
                     if let Some(b) = refs.get("base_sha").and_then(|v| v.as_str()) {
                         env.base_sha = Some(b.to_string());
                     }
                     if let Some(s) = refs.get("start_sha").and_then(|v| v.as_str()) {
                         env.start_sha = Some(s.to_string());
-                    }
-                    if let Some(h) = refs.get("head_sha").and_then(|v| v.as_str()) {
-                        env.head_sha = Some(h.to_string());
                     }
                 }
                 if let Some(changes) = val.get("changes").and_then(|c| c.as_array()) {
@@ -1582,13 +1816,27 @@ async fn publish_gitlab(
                             .get("new_path")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
+                        let old_path = ch
+                            .get("old_path")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(new_path);
+                        let new_file = ch
+                            .get("new_file")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let deleted = ch
                             .get("deleted_file")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         let diff = ch.get("diff").and_then(|v| v.as_str()).unwrap_or_default();
                         if !new_path.is_empty() && !diff.is_empty() {
-                            let _ = writeln!(diff_chunks, "diff --git a/{new_path} b/{new_path}");
+                            let _ = writeln!(diff_chunks, "diff --git a/{old_path} b/{new_path}");
+                            if new_file {
+                                let _ = writeln!(diff_chunks, "--- /dev/null");
+                            } else {
+                                let _ = writeln!(diff_chunks, "--- a/{old_path}");
+                            }
                             if deleted {
                                 let _ = writeln!(diff_chunks, "+++ /dev/null");
                             } else {
@@ -1665,17 +1913,22 @@ async fn publish_gitlab(
                 InlineAnchor::FullSpan { end_line, .. }
                 | InlineAnchor::EndLineOnly { end_line, .. } => end_line,
             };
+            let (old_path, old_line_opt) = diff_map.gitlab_position(&c.path, new_line);
+            let mut position = serde_json::json!({
+                "position_type": "text",
+                "base_sha": base_sha,
+                "start_sha": start_sha,
+                "head_sha": head_sha,
+                "old_path": old_path,
+                "new_path": c.path,
+                "new_line": new_line,
+            });
+            if let Some(old_line) = old_line_opt {
+                position["old_line"] = serde_json::json!(old_line);
+            }
             let payload = serde_json::json!({
                 "body": c.body,
-                "position": {
-                    "position_type": "text",
-                    "base_sha": base_sha,
-                    "start_sha": start_sha,
-                    "head_sha": head_sha,
-                    "old_path": c.path,
-                    "new_path": c.path,
-                    "new_line": new_line,
-                }
+                "position": position,
             });
             match client
                 .post(format!("{mr_base_url}/discussions"))
@@ -1709,13 +1962,14 @@ async fn publish_gitlab(
     }
 
     // 4. Upsert top-level MR overview note (`<!-- clausura-review -->`).
-    let overview_md = render_overview_comment(
+    let overview_md = render_overview_comment_with_verdict(
         report,
         &opts.task_name,
         posted_inline,
         skipped_existing,
         resolved_stale,
         &fallback,
+        opts.verdict_known,
     );
     let (updated_overview, created_overview) =
         upsert_gitlab_overview_note(client, &mr_base_url, &env.token, &overview_md).await?;
@@ -2088,6 +2342,7 @@ index 1111111..2222222 100644
             event_policy: ReviewEventPolicy::Comment,
             max_inline_comments: 30,
             dry_run: false,
+            verdict_known: true,
         };
 
         let outcome = publish_review(&report, &opts).await.unwrap();
@@ -2111,6 +2366,12 @@ index 1111111..2222222 100644
         let payload: serde_json::Value = serde_json::from_slice(&review_req.body).unwrap();
         assert_eq!(payload["event"], "COMMENT");
         assert_eq!(payload["commit_id"], "abcdef1234567890");
+        assert!(
+            payload["body"]
+                .as_str()
+                .is_some_and(|b| !b.trim().is_empty()),
+            "GitHub create-review payload must always carry a non-empty top-level body"
+        );
         let comments = payload["comments"].as_array().unwrap();
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0]["path"], "src/db.rs");
@@ -2181,8 +2442,8 @@ index 1111111..2222222 100644
         let new_f = sample_finding(
             "sql-injection",
             "src/db.rs",
+            9,
             10,
-            11,
             "new_ev",
             Some("    exec_safe(id);"),
         );
@@ -2283,10 +2544,183 @@ index 1111111..2222222 100644
             })
             .unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&disc_req.body).unwrap();
-        assert_eq!(payload["position"]["new_line"], 11);
+        assert_eq!(payload["position"]["new_line"], 10);
+        assert!(
+            payload["position"].get("old_line").is_none(),
+            "added '+' lines must omit old_line"
+        );
         assert!(payload["body"]
             .as_str()
             .unwrap()
             .contains("```suggestion:-1+0\n    exec_safe(id);\n```"));
+    }
+
+    #[tokio::test]
+    async fn test_gitlab_stale_head_aborts_and_renamed_context_lines_preserve_coordinates() {
+        let server = MockServer::start().await;
+
+        // Context line `println!("done");` in SAMPLE_DIFF is old_line=11, new_line=12,
+        // inside a renamed file `src/legacy_db.rs -> src/db.rs`.
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/merge_requests/99/changes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "diff_refs": {
+                    "base_sha": "aaa111",
+                    "start_sha": "bbb222",
+                    "head_sha": "newer_commit_sha"
+                },
+                "changes": [{
+                    "old_path": "src/legacy_db.rs",
+                    "new_path": "src/db.rs",
+                    "deleted_file": false,
+                    "diff": "@@ -8,5 +8,6 @@ fn query(id: &str) {\n     let prefix = \"u_\";\n-    let q = \"SELECT 1\";\n+    let q = format!(\"SELECT * FROM users WHERE id = '{}'\", id);\n+    exec(&q);\n     println!(\"done\");\n }\n"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        // 1. Stale commit_sha ("older_reviewed_sha" != "newer_commit_sha") must abort before
+        //    resolving discussions or posting stale fixes!
+        let ctx_finding = sample_finding("ctx-issue", "src/db.rs", 12, 12, "println", None);
+        let report = make_report(vec![ctx_finding], RunStatus::Complete, 1);
+        let stale_opts = PublishOptions {
+            platform: ReviewPlatform::GitLab,
+            repo: Some("acme/app".into()),
+            pr_number: Some(99),
+            token: Some("glpat-test".into()),
+            api_url: Some(format!("{}/api/v4", server.uri())),
+            commit_sha: Some("older_reviewed_sha".into()),
+            ..Default::default()
+        };
+        let err = publish_review(&report, &stale_opts).await.unwrap_err();
+        assert!(err.contains("moved from reviewed commit older_reviewed_sha to newer_commit_sha"));
+
+        // 2. Matching commit_sha ("newer_commit_sha") posts with old_path="src/legacy_db.rs"
+        //    and BOTH old_line=11 and new_line=12 for the unchanged context line!
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/v4/projects/acme%2Fapp/merge_requests/99/discussions",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/v4/projects/acme%2Fapp/merge_requests/99/discussions",
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "disc-ctx"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/merge_requests/99/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/acme%2Fapp/merge_requests/99/notes"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 88})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let match_opts = PublishOptions {
+            commit_sha: Some("newer_commit_sha".into()),
+            ..stale_opts
+        };
+        let outcome = publish_review(&report, &match_opts).await.unwrap();
+        assert_eq!(outcome.posted_inline, 1);
+
+        let requests = server.received_requests().await.unwrap();
+        let disc_req = requests
+            .iter()
+            .find(|r| {
+                r.method.as_str() == "POST"
+                    && r.url.path() == "/api/v4/projects/acme%2Fapp/merge_requests/99/discussions"
+            })
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&disc_req.body).unwrap();
+        assert_eq!(payload["position"]["old_path"], "src/legacy_db.rs");
+        assert_eq!(payload["position"]["new_path"], "src/db.rs");
+        assert_eq!(payload["position"]["old_line"], 11);
+        assert_eq!(payload["position"]["new_line"], 12);
+    }
+
+    #[tokio::test]
+    async fn test_artifact_loading_rejects_legacy_summary_and_preserves_sarif_verdict() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Legacy summary without `findings` array must be rejected when `--sarif` is omitted.
+        let legacy_summary = tmp.path().join("legacy-summary.json");
+        std::fs::write(
+            &legacy_summary,
+            r#"{"task_id":"t","status":"complete","findings_count":3,"exit_code":1}"#,
+        )
+        .unwrap();
+        let err = load_artifact_report(None, Some(&legacy_summary), None).unwrap_err();
+        assert!(err.contains("does not include a `findings` array"));
+
+        // 2. Clausura SARIF with recorded gate verdict (`exit_code = 1` on a Warning-only gate!)
+        //    preserves `exit_code = 1` and `verdict_known = true` even without `--summary`.
+        let warn_finding = Finding {
+            id: Uuid::new_v4(),
+            rule_id: "warn-gate".into(),
+            severity: Severity::Warning,
+            message: "gated warning".into(),
+            location: None,
+            evidence: "x".into(),
+            suggestion: None,
+        };
+        let violations = vec![RuleViolation {
+            rule_id: "warn-gate".into(),
+            description: "Zero warnings allowed".into(),
+            actual_count: 1,
+            max_allowed: 0,
+            action: GateAction::Fail,
+        }];
+        let sarif_with_verdict = tmp.path().join("clausura.sarif");
+        SarifFormatter::write_to_file_with_verdict(
+            &[warn_finding],
+            &sarif_with_verdict,
+            false,
+            None,
+            Some(1),
+            &violations,
+        )
+        .unwrap();
+
+        let loaded = load_artifact_report(Some(&sarif_with_verdict), None, None).unwrap();
+        assert!(loaded.verdict_known);
+        assert_eq!(loaded.report.exit_code, 1);
+        assert_eq!(loaded.report.violations.len(), 1);
+        assert_eq!(
+            ReviewEventPolicy::Auto.github_event(&loaded.report),
+            "REQUEST_CHANGES"
+        );
+
+        // 3. External SARIF without gate verdict sets `verdict_known = false` and refuses `--review-event auto`.
+        let bare_sarif = tmp.path().join("external.sarif");
+        std::fs::write(
+            &bare_sarif,
+            r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Other"}},"results":[]}]}"#,
+        )
+        .unwrap();
+        let bare_loaded = load_artifact_report(Some(&bare_sarif), None, None).unwrap();
+        assert!(!bare_loaded.verdict_known);
+        let auto_err = publish_review(
+            &bare_loaded.report,
+            &PublishOptions {
+                platform: ReviewPlatform::GitHub,
+                event_policy: ReviewEventPolicy::Auto,
+                dry_run: true,
+                verdict_known: bare_loaded.verdict_known,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(auto_err.contains("Gate verdict is absent"));
     }
 }
