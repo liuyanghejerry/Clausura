@@ -755,11 +755,15 @@ fn build_system_prompt(contract: &TaskContract, has_report_finding: bool) -> Str
          Respond with a JSON object of the form:\n\
          {\"findings\": [{\"rule_id\": \"...\", \"severity\": \"hint|info|warning|error\", \
          \"message\": \"...\", \"evidence\": \"...\", \"location\": {\"file\": \"...\", \
-         \"line_start\": 1, \"line_end\": 1, \"column_start\": 1, \"column_end\": 1}}]}\n\
+         \"line_start\": 1, \"line_end\": 1, \"column_start\": 1, \"column_end\": 1}, \
+         \"suggestion\": \"...\"}]}\n\
          Rules:\n\
          - `severity` MUST be one of: `hint`, `info`, `warning`, `error`.\n\
          - `location` is optional; omit it when there is no specific file location.\n\
-         - Include concrete `evidence` (code snippet or observed fact) for every finding.",
+         - Include concrete `evidence` (code snippet or observed fact) for every finding.\n\
+         - `suggestion` is optional: provide exact replacement code for `line_start..=line_end` \
+         (preserving indentation, without markdown fences) ONLY when a local fix is unambiguous; \
+         otherwise omit `suggestion`.",
     );
 
     if has_report_finding {
@@ -1347,6 +1351,9 @@ pub(crate) fn dedup_findings(findings: Vec<Finding>) -> Vec<Finding> {
             if existing.evidence.trim().is_empty() && !candidate.evidence.trim().is_empty() {
                 existing.evidence = candidate.evidence;
             }
+            if existing.suggestion.is_none() && candidate.suggestion.is_some() {
+                existing.suggestion = candidate.suggestion;
+            }
             if candidate.severity > existing.severity {
                 existing.severity = candidate.severity;
             }
@@ -1536,6 +1543,32 @@ pub(crate) fn normalize_finding_value(el: &mut serde_json::Value) {
     fix_finding_message(el);
     fix_finding_location(el);
     fix_finding_severity(el);
+    fix_finding_suggestion(el);
+}
+
+fn fix_finding_suggestion(el: &mut serde_json::Value) {
+    let Some(obj) = el.as_object_mut() else {
+        return;
+    };
+    if !obj.contains_key("suggestion") {
+        if let Some(alias) = obj.get("suggested_fix").and_then(|v| v.as_str()) {
+            let alias = alias.to_string();
+            obj.insert("suggestion".to_string(), serde_json::Value::String(alias));
+        }
+    }
+    if let Some(val) = obj.get("suggestion") {
+        let cleaned = val
+            .as_str()
+            .and_then(crate::suppression::clean_suggestion_text);
+        match cleaned {
+            Some(s) => {
+                obj.insert("suggestion".to_string(), serde_json::Value::String(s));
+            }
+            None => {
+                obj.remove("suggestion");
+            }
+        }
+    }
 }
 
 /// Normalize well-known severity synonyms emitted by LLMs (`high`, `critical`,
@@ -3240,6 +3273,7 @@ mod tests {
             message: message.into(),
             location: None,
             evidence: "e".into(),
+            suggestion: None,
         }
     }
 

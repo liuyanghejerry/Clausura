@@ -423,6 +423,7 @@ Use provider-side limits for a hard billing ceiling.
 | `CLAUSURA_SHELL_TIMEOUT` | `task.shell_timeout_secs` |
 | `CLAUSURA_MAX_ITERATIONS` | `task.max_iterations` |
 | `CLAUSURA_VERIFY`   | `task.verify.enabled` |
+| `CLAUSURA_REVIEW_EVENT` | `--review-event` policy (`comment`, `auto`, `request-changes`, `approve`) |
 | `TYPESAFE_API_KEY`  | Decision-model key for findings verification (not a Clausura override) |
 
 Config loading priority: YAML file < CLI flags < environment variables. Empty model, vendor, and API-key overrides are ignored. When `vendor.api_key_env` is configured, its nonempty value takes precedence over `CLAUSURA_API_KEY`, then `--api-key`.
@@ -447,10 +448,28 @@ clausura run [OPTIONS]
       --markdown <PATH>     Developer-friendly Markdown review report (GitHub Step Summary / PR comment)
       --baseline <PATH>     Filter out legacy findings matching a saved baseline JSON
       --write-baseline <P>  Write current findings as a baseline JSON file
+      --shard-cache-dir <P> Content-addressed shard cache directory across commits
+      --publish-review      Publish inline PR/MR review threads (with suggested fixes) and update overview comment
+      --review-event <POL>  GitHub PR review event: comment (default), auto, request-changes, approve
       --resume              Resume from last checkpoint
       --log-format <FMT>    Log format (json|pretty)   [default: json]
       --dry-run             Validate config and print the execution plan
       --validate-config     Validate config and exit
+```
+
+Interactive local self-check (colored terminal output + inline fix diff previews, without writing `clausura-output.sarif` unless `--output` is passed):
+
+```
+clausura check                      Review working-tree changes locally
+clausura check --staged             Review staged index changes (`git diff --cached`, pre-commit friendly)
+clausura check --base origin/main   Review committed branch changes before pushing
+```
+
+Standalone PR/MR inline review publisher (GitHub Pull Request Reviews with ```` ```suggestion ```` blocks & GitLab MR Discussions with ```` ```suggestion:-N+0 ```` blocks, cross-push fingerprint deduplication, and stale-thread auto-resolution):
+
+```
+clausura publish --summary summary.json --sarif clausura-output.sarif
+clausura publish --sarif clausura-output.sarif --dry-run
 ```
 
 Checkpoint management:

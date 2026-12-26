@@ -7,7 +7,13 @@ use tracing_subscriber::prelude::*;
 /// (defaults to `info`). All log output goes to stderr; stdout is reserved
 /// for SARIF output.
 pub fn init(format: &LogFormat) {
-    let level = std::env::var("CLAUSURA_LOG").unwrap_or_else(|_| "info".to_string());
+    init_with_default_level(format, "info");
+}
+
+/// Initialize logging with a caller-specified default filter level when
+/// `CLAUSURA_LOG` is unset (e.g. `"warn"` for interactive `clausura check`).
+pub fn init_with_default_level(format: &LogFormat, default_level: &str) {
+    let level = std::env::var("CLAUSURA_LOG").unwrap_or_else(|_| default_level.to_string());
 
     let env_filter = tracing_subscriber::EnvFilter::builder().parse_lossy(&level);
 

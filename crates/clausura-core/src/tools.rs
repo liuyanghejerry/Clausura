@@ -441,6 +441,7 @@ impl Tool for ReadFileTool {
 pub struct GitDiffTool {
     workspace_root: PathBuf,
     review_range: Option<(String, String)>,
+    staged_only: bool,
     spill: Option<Arc<SpillStore>>,
 }
 
@@ -450,6 +451,7 @@ impl GitDiffTool {
             workspace_root,
             spill: None,
             review_range: None,
+            staged_only: false,
         }
     }
 
@@ -457,6 +459,13 @@ impl GitDiffTool {
     /// model-supplied base/staged arguments. Path and context remain available.
     pub fn with_review_range(mut self, range: (String, String)) -> Self {
         self.review_range = Some(range);
+        self
+    }
+
+    /// Pin review diffs to staged index changes (`git diff --cached`),
+    /// independent of model-supplied base/staged arguments.
+    pub fn with_staged_only(mut self, staged_only: bool) -> Self {
+        self.staged_only = staged_only;
         self
     }
 
@@ -498,6 +507,11 @@ impl Tool for GitDiffTool {
             return "Get committed changes in the configured PR range. The range is fixed; \
                     base and staged arguments do not override it. Use path to select a file \
                     and context for surrounding lines.";
+        }
+        if self.staged_only {
+            return "Get staged changes in the Git index (`git diff --cached`). Staged mode is \
+                    fixed; base and staged arguments do not override it. Use path to select a \
+                    file and context for surrounding lines.";
         }
         "Get the git diff. Use 'base' to diff against a branch, or 'staged' for staged \
          changes only. Prefer 'path' to scope the diff to a single file (much cheaper \
@@ -542,6 +556,8 @@ impl Tool for GitDiffTool {
         if let Some((merge_base, head)) = &self.review_range {
             git_args.push(merge_base.clone());
             git_args.push(head.clone());
+        } else if self.staged_only {
+            git_args.push("--cached".to_string());
         } else if let Some(base_ref) = base {
             git_args.push(base_ref.to_string());
         } else if staged {
@@ -1454,6 +1470,10 @@ impl Tool for ReportFindingTool {
                     "type": "string",
                     "description": "Relevant code snippet or factual evidence supporting this finding"
                 },
+                "suggestion": {
+                    "type": "string",
+                    "description": "Optional exact replacement lines for location.line_start..=line_end (preserving indentation, without markdown fences). Omit unless a local fix is unambiguous."
+                },
                 "location": {
                     "type": "object",
                     "description": "Optional source code location",
@@ -1557,11 +1577,33 @@ pub(crate) fn default_tools_for_range(
     spill: Option<Arc<SpillStore>>,
     review_range: Option<&(String, String)>,
 ) -> ToolRegistry {
+    default_tools_with_mode(
+        workspace_root,
+        allowlist,
+        shell_timeout_secs,
+        shell_env_passthrough,
+        spill,
+        review_range,
+        false,
+    )
+}
+
+pub(crate) fn default_tools_with_mode(
+    workspace_root: PathBuf,
+    allowlist: &[String],
+    shell_timeout_secs: u64,
+    shell_env_passthrough: &[String],
+    spill: Option<Arc<SpillStore>>,
+    review_range: Option<&(String, String)>,
+    staged_only: bool,
+) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(ReadFileTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
     let mut git_diff = GitDiffTool::new(workspace_root.clone()).with_spill_maybe(spill.clone());
     if let Some(range) = review_range {
         git_diff = git_diff.with_review_range(range.clone());
+    } else if staged_only {
+        git_diff = git_diff.with_staged_only(true);
     }
     registry.register(git_diff);
     registry.register(

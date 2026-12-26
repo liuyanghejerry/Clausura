@@ -1,7 +1,9 @@
 use clap::{Parser, Subcommand};
 use colored::*;
+use commands::check::CheckArgs;
 use commands::eval::EvalArgs;
 use commands::init::InitArgs;
+use commands::publish::PublishArgs;
 use commands::run::RunArgs;
 use commands::snapshot::SnapshotArgs;
 use std::io::{self, IsTerminal, Write};
@@ -17,7 +19,9 @@ mod commands;
                    \n\
                    EXAMPLES:\n  \
                    clausura init                            Scaffold .clausura.yaml and starter skill\n  \
-                   clausura run --config .clausura.yaml    Run a task\n  \
+                   clausura check --staged                  Interactive local review of staged changes\n  \
+                   clausura run --config .clausura.yaml    Run a CI gating task\n  \
+                   clausura publish --summary summary.json Publish inline PR/MR review comments\n  \
                    clausura run --dry-run                   Validate config and print plan\n  \
                    clausura pricing --vendor openai        Show offline prices for a provider\n  \
                    clausura snapshot list                   List checkpoints\n  \
@@ -33,8 +37,12 @@ struct Cli {
 enum Commands {
     /// Initialize .clausura.yaml and a starter skill for this repository
     Init(InitArgs),
+    /// Run a developer-friendly local review with colored findings and fix diffs
+    Check(Box<CheckArgs>),
     /// Run a Clausura task
     Run(Box<RunArgs>),
+    /// Publish review findings as inline GitHub PR or GitLab MR comments
+    Publish(Box<PublishArgs>),
     /// Show bundled model prices and their source
     Pricing {
         /// List rates for a provider such as openai, anthropic or openrouter
@@ -64,8 +72,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
             Ok(())
         }
+        Commands::Check(args) => {
+            let exit_code = commands::check::execute(*args).await;
+            std::process::exit(exit_code);
+        }
         Commands::Run(args) => {
             let exit_code = commands::run::execute(*args).await;
+            std::process::exit(exit_code);
+        }
+        Commands::Publish(args) => {
+            let exit_code = commands::publish::execute(*args).await;
             std::process::exit(exit_code);
         }
         Commands::Pricing { vendor, license } => {

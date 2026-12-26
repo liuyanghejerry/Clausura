@@ -137,6 +137,13 @@ impl MarkdownFormatter {
                         let snippet: String = ev.chars().take(240).collect();
                         let _ = writeln!(out, "  > `{}`", snippet.replace('\n', " "));
                     }
+                    if let Some(ref suggestion) = f.suggestion {
+                        if !suggestion.trim().is_empty() {
+                            for line in fenced_code_block("suggestion", suggestion).lines() {
+                                let _ = writeln!(out, "  {line}");
+                            }
+                        }
+                    }
                 }
                 out.push('\n');
             }
@@ -166,6 +173,36 @@ impl MarkdownFormatter {
         }
         fs::write(path, Self::render(report, task_name))
     }
+}
+
+/// Build a Markdown fenced code block whose delimiter is strictly longer than
+/// any run of backticks inside `body`, preventing embedded triple-backticks in
+/// repository code or untrusted suggestions from breaking out of the fence.
+pub fn fenced_code_block(info_string: &str, body: &str) -> String {
+    let max_run = max_backtick_run(body);
+    let fence = "`".repeat(max_run.max(2) + 1);
+    let body_clean = body.strip_suffix('\n').unwrap_or(body);
+    if info_string.is_empty() {
+        format!("{fence}\n{body_clean}\n{fence}")
+    } else {
+        format!("{fence}{info_string}\n{body_clean}\n{fence}")
+    }
+}
+
+fn max_backtick_run(s: &str) -> usize {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > max_run {
+                max_run = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    max_run
 }
 
 fn count_severity(findings: &[Finding], target: &Severity) -> usize {
@@ -200,6 +237,9 @@ mod tests {
                         column_end: 1,
                     }),
                     evidence: "format!(\"SELECT * FROM t WHERE id={}\", id)".into(),
+                    suggestion: Some(
+                        "conn.query(\"SELECT * FROM t WHERE id = $1\", &[&id])".into(),
+                    ),
                 },
                 Finding {
                     id: Uuid::new_v4(),
@@ -208,6 +248,7 @@ mod tests {
                     message: "Debug log left in handler".into(),
                     location: None,
                     evidence: String::new(),
+                    suggestion: None,
                 },
             ],
             cost_usd: None,
@@ -244,6 +285,15 @@ mod tests {
         assert!(md.contains("Unsanitized SQL query"));
         assert!(md.contains("Warnings (1)"));
         assert!(md.contains("1250"));
+        assert!(md.contains("```suggestion"));
+        assert!(md.contains("SELECT * FROM t WHERE id = $1"));
+    }
+
+    #[test]
+    fn test_fenced_code_block_escapes_embedded_backticks() {
+        let block = fenced_code_block("suggestion", "let md = \"```injected```\";");
+        assert!(block.starts_with("````suggestion\n"));
+        assert!(block.ends_with("\n````"));
     }
 
     #[test]

@@ -153,6 +153,10 @@ pub struct Finding {
     /// omit it, so it defaults to empty instead of failing schema validation.
     #[serde(default)]
     pub evidence: String,
+    /// Optional exact replacement lines for `location.line_start..=line_end`
+    /// (validated against workspace source lines before SARIF / PR review emission).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
 }
 
 /// Gate action for rule violations
@@ -1269,8 +1273,32 @@ mod tests {
                 column_end: 5,
             }),
             evidence: "evidence text".into(),
+            suggestion: None,
         };
         let json = serde_json::to_string_pretty(&finding).unwrap();
+        let deserialized: Finding = serde_json::from_str(&json).unwrap();
+        assert_eq!(finding, deserialized);
+    }
+
+    #[test]
+    fn test_finding_round_trip_with_suggestion() {
+        let finding = Finding {
+            id: uuid::Uuid::new_v4(),
+            rule_id: "sql-injection".into(),
+            severity: Severity::Error,
+            message: "Use parameterized query".into(),
+            location: Some(Location {
+                file: "src/db.rs".into(),
+                line_start: 10,
+                line_end: 10,
+                column_start: 1,
+                column_end: 40,
+            }),
+            evidence: "format!(\"SELECT {}\", id)".into(),
+            suggestion: Some("    conn.query(\"SELECT $1\", &[&id])?;".into()),
+        };
+        let json = serde_json::to_string_pretty(&finding).unwrap();
+        assert!(json.contains("\"suggestion\""));
         let deserialized: Finding = serde_json::from_str(&json).unwrap();
         assert_eq!(finding, deserialized);
     }
@@ -1284,6 +1312,7 @@ mod tests {
             message: "No location".into(),
             location: None,
             evidence: "".into(),
+            suggestion: None,
         };
         let json = serde_json::to_string(&finding).unwrap();
         let deserialized: Finding = serde_json::from_str(&json).unwrap();

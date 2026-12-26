@@ -263,6 +263,7 @@ dependencies = [
  "colored",
  "predicates",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]

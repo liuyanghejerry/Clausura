@@ -182,3 +182,169 @@ fn pricing_dry_run_uses_the_effective_endpoint_and_model_without_a_key() {
         .success()
         .stderr(predicate::str::contains("usage.cost"));
 }
+
+#[test]
+fn test_check_staged_fast_passes_on_empty_index_without_polluting_worktree() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Initialize a real git repo with one committed file and zero staged edits.
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(root)
+        .args(["add", "Cargo.toml"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(root)
+        .args(["commit", "-m", "init"])
+        .status()
+        .unwrap()
+        .success());
+
+    Command::cargo_bin("clausura")
+        .unwrap()
+        .args(["init", "--workspace", root.to_str().unwrap()])
+        .assert()
+        .success();
+
+    Command::cargo_bin("clausura")
+        .unwrap()
+        .env_remove("CLAUSURA_API_KEY")
+        .args([
+            "check",
+            "--config",
+            root.join(".clausura.yaml").to_str().unwrap(),
+            "--workspace",
+            root.to_str().unwrap(),
+            "--staged",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("No staged changes"));
+
+    assert!(
+        !root.join("clausura-output.sarif").exists(),
+        "clausura check without --output must not pollute workspace with SARIF"
+    );
+}
+
+#[test]
+fn test_publish_dry_run_reconstructs_sarif_fixes_and_overview() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path();
+
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn run() {\n    old();\n}\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(root)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(root)
+        .args(["commit", "-m", "base"])
+        .status()
+        .unwrap()
+        .success());
+
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn run() {\n    unsafe_call();\n}\n",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(root)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(root)
+        .args(["commit", "-m", "change"])
+        .status()
+        .unwrap()
+        .success());
+
+    let sarif_path = root.join("review.sarif");
+    let sarif_json = serde_json::json!({
+        "version": "2.1.0",
+        "runs": [{
+            "tool": { "driver": { "name": "Clausura", "rules": [{"id": "unsafe-call"}] } },
+            "results": [{
+                "ruleId": "unsafe-call",
+                "level": "error",
+                "message": { "text": "Replace unsafe_call with safe_call" },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": "src/lib.rs" },
+                        "region": { "startLine": 2, "endLine": 2 }
+                    }
+                }],
+                "fixes": [{
+                    "description": { "text": "Apply suggested fix" },
+                    "artifactChanges": [{
+                        "artifactLocation": { "uri": "src/lib.rs" },
+                        "replacements": [{
+                            "deletedRegion": { "startLine": 2, "endLine": 2 },
+                            "insertedContent": { "text": "    safe_call();\n" }
+                        }]
+                    }]
+                }]
+            }]
+        }]
+    });
+    std::fs::write(
+        &sarif_path,
+        serde_json::to_string_pretty(&sarif_json).unwrap(),
+    )
+    .unwrap();
+
+    Command::cargo_bin("clausura")
+        .unwrap()
+        .args([
+            "publish",
+            "--sarif",
+            sarif_path.to_str().unwrap(),
+            "--platform",
+            "github",
+            "--workspace",
+            root.to_str().unwrap(),
+            "--base",
+            "HEAD~1",
+            "--commit",
+            "HEAD",
+            "--dry-run",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("<!-- clausura-review -->"))
+        .stdout(predicate::str::contains("```suggestion"))
+        .stderr(predicate::str::contains("1 inline-eligible"));
+}

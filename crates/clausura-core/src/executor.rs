@@ -7,7 +7,7 @@ use crate::provider::{create_provider_with_options, ProviderOptions, UsageCounte
 use crate::rules::RuleEngine;
 use crate::sarif::SarifFormatter;
 use crate::snapshot::SnapshotManager;
-use crate::tools::default_tools_for_range;
+use crate::tools::{default_tools_for_range, default_tools_with_mode};
 use crate::types::{
     ExecutionReport, Finding, GateRule, IncompleteReason, Message, OnIncompletePolicy,
     PreflightCheck, ProviderError, Role, RunStatus, Severity, ShardIncompletePolicy,
@@ -22,6 +22,12 @@ use std::time::Instant;
 pub struct ExecutionOptions {
     /// Keep context archives, spill files and event logs after a successful run.
     pub preserve_archives: bool,
+    /// Skip writing SARIF output to `config.output` (used by `clausura check`
+    /// when `--output` is not requested, avoiding worktree pollution).
+    pub skip_sarif_output: bool,
+    /// Pin `git_diff` to staged index changes (`git diff --cached`), bypassing
+    /// committed-range sharding.
+    pub staged_only: bool,
 }
 
 /// The task deadline may interrupt any await in the executor. Keep the
@@ -75,7 +81,7 @@ pub async fn execute_task_with_options(
         }
         report.token_usage = progress.usage.snapshot();
         report.cost_usd = progress.budget.as_ref().map(Budget::spent);
-        write_error_outputs(config, &report, progress.shards);
+        write_error_outputs(config, &report, progress.shards, options.skip_sarif_output);
     }
     if let Some(md_path) = &config.markdown {
         if let Err(e) =
@@ -90,17 +96,24 @@ pub async fn execute_task_with_options(
     report
 }
 
-fn write_error_outputs(config: &Config, report: &ExecutionReport, shards: Option<ShardProgress>) {
+fn write_error_outputs(
+    config: &Config,
+    report: &ExecutionReport,
+    shards: Option<ShardProgress>,
+    skip_sarif_output: bool,
+) {
     // Replace preceding successful reports even when an inner deadline wins
     // the race with the overall timeout, or setup fails before the agent runs.
     let reason = report.incomplete_reason;
-    if let Err(e) = SarifFormatter::write_to_file_with_status(
-        &report.findings,
-        &config.output,
-        true,
-        Some(reason.map_or("execution_error", |r| r.as_str())),
-    ) {
-        eprintln!("Warning: Failed to write SARIF: {e}");
+    if !skip_sarif_output {
+        if let Err(e) = SarifFormatter::write_to_file_with_status(
+            &report.findings,
+            &config.output,
+            true,
+            Some(reason.map_or("execution_error", |r| r.as_str())),
+        ) {
+            eprintln!("Warning: Failed to write SARIF: {e}");
+        }
     }
     if let Some(mut shards) = shards {
         let why = reason.map_or("execution_error", |r| r.as_str());
@@ -123,6 +136,7 @@ fn write_error_outputs(config: &Config, report: &ExecutionReport, shards: Option
             report.duration_ms,
             &shards.records,
             report.verification.as_ref(),
+            &report.violations,
         );
     } else if let Some(path) = &config.summary {
         write_run_summary(
@@ -136,6 +150,7 @@ fn write_error_outputs(config: &Config, report: &ExecutionReport, shards: Option
             report.cost_usd,
             report.duration_ms,
             report.verification.as_ref(),
+            &report.violations,
         );
     }
 }
@@ -172,6 +187,9 @@ async fn execute_task_inner(
         Err(message) => return execution_error(config, Instant::now(), message, None),
     };
     let review_range = config.review_range.as_ref();
+    if options.staged_only {
+        return execute_single_task(config, options, None, progress).await;
+    }
     if let Some(sharding) = &config.task.sharding {
         if sharding.mode == ShardingMode::Off {
             return execute_single_task(config, options, review_range, progress).await;
@@ -589,8 +607,9 @@ pub async fn plan_sharding_preview(
 /// export, and optional `--baseline` legacy filtering before gating.
 fn apply_suppression_and_baseline(
     config: &Config,
-    findings: Vec<Finding>,
+    mut findings: Vec<Finding>,
 ) -> Result<Vec<Finding>, String> {
+    crate::suppression::sanitize_finding_suggestions(&config.workspace, &mut findings);
     let (findings, suppressed) =
         crate::suppression::apply_inline_suppressions(&config.workspace, findings);
     if !suppressed.is_empty() {
@@ -1337,13 +1356,15 @@ async fn execute_sharded_task_with_plan(
         clear_shard_checkpoint(&workspace, &task_id);
     }
 
-    if let Err(e) = SarifFormatter::write_to_file_with_status(
-        &all_findings,
-        &config.output,
-        status == RunStatus::Incomplete,
-        reason_code,
-    ) {
-        eprintln!("Warning: Failed to write SARIF: {}", e);
+    if !options.skip_sarif_output {
+        if let Err(e) = SarifFormatter::write_to_file_with_status(
+            &all_findings,
+            &config.output,
+            status == RunStatus::Incomplete,
+            reason_code,
+        ) {
+            eprintln!("Warning: Failed to write SARIF: {}", e);
+        }
     }
 
     // The sharded run always writes a summary — it is the aggregation
@@ -1361,6 +1382,7 @@ async fn execute_sharded_task_with_plan(
         start.elapsed().as_millis() as u64,
         shard_records,
         verification.as_ref(),
+        &gate_result.violations,
     );
 
     for v in &gate_result.violations {
@@ -1414,12 +1436,15 @@ fn write_sharded_summary(
     duration_ms: u64,
     shard_records: &[ShardRecord],
     verification: Option<&crate::types::VerificationSummary>,
+    violations: &[crate::types::RuleViolation],
 ) {
     let mut summary = serde_json::json!({
         "task_id": task_id,
         "status": status,
         "reason": reason,
         "findings_count": findings.len(),
+        "findings": findings,
+        "violations": violations,
         "exit_code": exit_code,
         "token_usage": usage,
         "duration_ms": duration_ms,
@@ -1513,13 +1538,14 @@ async fn execute_single_task(
             .with_event_log(event_log.clone()),
     );
 
-    let mut tools = default_tools_for_range(
+    let mut tools = default_tools_with_mode(
         config.workspace.clone(),
         &config.task.tool_allowlist,
         config.task.shell_timeout_secs,
         &config.task.shell_env_passthrough,
         Some(spill_store.clone()),
         review_range,
+        options.staged_only,
     );
 
     // Progressive skill disclosure: bodies served by read_skill on demand.
@@ -1771,13 +1797,15 @@ async fn execute_single_task(
     }
 
     let reason_code = agent_result.incomplete_reason.map(|r| r.as_str());
-    if let Err(e) = SarifFormatter::write_to_file_with_status(
-        &all_findings,
-        &config.output,
-        agent_result.incomplete_reason.is_some(),
-        reason_code,
-    ) {
-        eprintln!("Warning: Failed to write SARIF: {}", e);
+    if !options.skip_sarif_output {
+        if let Err(e) = SarifFormatter::write_to_file_with_status(
+            &all_findings,
+            &config.output,
+            agent_result.incomplete_reason.is_some(),
+            reason_code,
+        ) {
+            eprintln!("Warning: Failed to write SARIF: {}", e);
+        }
     }
 
     // Machine-readable run summary for CI: distinguishes "security findings"
@@ -1795,6 +1823,7 @@ async fn execute_single_task(
             budget.map(Budget::spent),
             agent_result.duration_ms,
             verification.as_ref(),
+            &gate_result.violations,
         );
     }
 
@@ -1841,12 +1870,15 @@ fn write_run_summary(
     cost_usd: Option<f64>,
     duration_ms: u64,
     verification: Option<&crate::types::VerificationSummary>,
+    violations: &[crate::types::RuleViolation],
 ) {
     let mut summary = serde_json::json!({
         "task_id": task_id,
         "status": status,
         "reason": incomplete_reason,
         "findings_count": findings.len(),
+        "findings": findings,
+        "violations": violations,
         "exit_code": exit_code,
         "token_usage": usage,
         "duration_ms": duration_ms,
@@ -2012,6 +2044,7 @@ fn parse_preflight_result(output: &str, check: &PreflightCheck) -> Result<Vec<Fi
             message: msg.to_string(),
             location,
             evidence: item.to_string().chars().take(200).collect(),
+            suggestion: None,
         });
     }
     Ok(findings)
@@ -2124,6 +2157,7 @@ mod tests {
             message: "Found critical issue".into(),
             location: None,
             evidence: "test".into(),
+            suggestion: None,
         }];
         let rules = vec![GateRule {
             rule_id: "critical".into(),
@@ -2155,6 +2189,7 @@ mod tests {
             message: "Test warning".into(),
             location: None,
             evidence: "".into(),
+            suggestion: None,
         }];
         SarifFormatter::write_to_file(&findings, &path).unwrap();
         assert!(path.exists());
@@ -2291,6 +2326,7 @@ mod tests {
             message: "reflected input".into(),
             location: None,
             evidence: "".into(),
+            suggestion: None,
         }];
         write_run_summary(
             &path,
@@ -2307,12 +2343,14 @@ mod tests {
             Some(0.012),
             1234,
             None,
+            &[],
         );
         let content = std::fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(parsed["status"], "incomplete");
         assert_eq!(parsed["reason"], "context_limit");
         assert_eq!(parsed["findings_count"], 1);
+        assert_eq!(parsed["findings"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["exit_code"], 2);
         assert_eq!(parsed["token_usage"]["total_tokens"], 15);
         assert_eq!(parsed["duration_ms"], 1234);
@@ -2330,6 +2368,7 @@ mod tests {
             None,
             0,
             None,
+            &[],
         );
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -2421,6 +2460,7 @@ mod tests {
                 column_end: 1,
             }),
             evidence: "".into(),
+            suggestion: None,
         }];
         let summary = format_preflight_summary(&findings);
         assert!(summary.contains("Preflight diagnostics"));
@@ -2555,6 +2595,7 @@ mod tests {
                 column_end: 1,
             }),
             evidence: evidence.into(),
+            suggestion: None,
         };
         // Exact duplicate and adjacent-line rephrasing collapse into one;
         // missing evidence is backfilled from the duplicate; distant line stays separate.
@@ -2589,6 +2630,7 @@ mod tests {
                 message: "SQLi".into(),
                 location: None,
                 evidence: "SELECT ...".into(),
+                suggestion: None,
             }],
             usage: Usage {
                 input_tokens: 400,
@@ -2629,6 +2671,7 @@ mod tests {
             42,
             &records,
             None,
+            &[],
         );
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -2660,6 +2703,7 @@ mod tests {
             message: "Missing auth".into(),
             location: None,
             evidence: "removed check".into(),
+            suggestion: None,
         };
         save_shard_cache(tmp.path(), &key1, std::slice::from_ref(&finding));
         let loaded = load_shard_cache(tmp.path(), &key1).expect("cache hit");

@@ -16,6 +16,7 @@ pub mod markdown;
 pub mod mcp;
 pub mod pricing;
 pub mod provider;
+pub mod publish;
 pub mod risk;
 pub mod rules;
 pub mod sarif;
