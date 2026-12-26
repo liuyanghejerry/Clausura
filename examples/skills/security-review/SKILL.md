@@ -47,7 +47,7 @@ description: 通用安全代码审查。检查 SQL 注入、XSS、硬编码密�
 
 ## 输出格式
 
-对每个发现按以下 JSON 格式输出，放在 `findings` 数组中：
+对每个发现按以下 JSON 格式输出，放在 `findings` 数组中。若修复方案是局部且无歧义的代码替换，请额外提供 `suggestion`（替换 `line_start..=line_end` 的精确代码行，保留缩进，不要包裹 Markdown 代码块围栏）：
 
 ```json
 {
@@ -61,6 +61,7 @@ description: 通用安全代码审查。检查 SQL 注入、XSS、硬编码密�
     "line_end": 15,
     "column_start": 13,
     "column_end": 62
-  }
+  },
+  "suggestion": "  const sql = \"SELECT * FROM users WHERE name = ?\";"
 }
 ```

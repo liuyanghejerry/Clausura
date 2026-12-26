@@ -86,6 +86,7 @@ A **task** is a single Clausura run defined by a `.clausura.yaml` config file. I
 | `message` | string | Human-readable description of the issue |
 | `evidence` | string | The code or text that triggered the finding |
 | `location` | object? | Optional file/line/column range |
+| `suggestion` | string? | Optional exact replacement code for `location.line_start..=line_end` (validated against workspace source lines and emitted as SARIF `fixes` and one-click PR/MR suggestion blocks) |
 
 The LLM is instructed to output findings as a JSON array. Clausura validates every finding against its schema — schema mismatches fail loudly, not silently.
 
@@ -143,7 +144,9 @@ The LLM is instructed to output findings as a JSON array. Clausura validates eve
 - **Context Manager**: Tracks token usage, truncates older messages to stay within `token_budget`, archives dropped context.
 - **Tool Registry** provides workspace-scoped reads and searches, Git diffs, and allowlisted command execution with a scrubbed environment.
 - **Rule Engine**: Deterministic counting engine. No LLM. Pure logic.
-- **SARIF Formatter**: Writes findings to `clausura-output.sarif` in SARIF v2.1.0 format.
+- **SARIF Formatter**: Writes findings (including validated `fixes`) to `clausura-output.sarif` in SARIF v2.1.0 format.
+- **Review Publisher**: Publishes diff-hunk-aware inline threads with one-click suggestions to GitHub Pull Requests and GitLab Merge Requests, deduplicating by fingerprint across pushes.
+- **Local Self-Check (`clausura check`)**: Runs the same bounded review loop locally against working-tree, `--staged`, or branch changes with colored terminal diff previews and zero workspace SARIF clutter.
 - **Snapshot Manager**: SQLite-based checkpoint store for crash recovery (`--resume`).
 
 ## Design Decisions

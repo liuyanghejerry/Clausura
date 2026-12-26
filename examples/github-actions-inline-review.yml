@@ -1,0 +1,50 @@
+# Copy to .github/workflows/clausura.yml in the repository to review.
+#
+# Runs Clausura on pull requests, posts inline PR review threads (with one-click
+# ```suggestion blocks for validated local fixes), updates a single idempotent
+# top-level overview comment across pushes, and gates merging via the job status.
+name: Clausura Inline Review
+on: [pull_request]
+
+permissions:
+  contents: read
+  pull-requests: write   # Required to post inline PR review threads and update the overview comment
+
+jobs:
+  review:
+    # Fork PRs and Dependabot do not receive the model secret in this workflow.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Review PR and publish inline comments
+        id: clausura
+        uses: liuyanghejerry/Clausura@v2
+        with:
+          config: .clausura.yaml
+          api_key: ${{ secrets.LLM_API_KEY }}
+          base: ${{ github.event.pull_request.base.sha }}
+          post_pr_comment: 'true'
+          # `comment` (default): let the CI status check gate merging (avoids GITHUB_TOKEN self-review blocks).
+          # Other options: `auto` (REQUEST_CHANGES on exit 1 / APPROVE on exit 0), `request-changes`, `approve`.
+          review_event: comment
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Optional alternative: if you run `clausura run` directly (e.g. in a custom container
+      # or separate job), you can publish saved artifacts in a decoupled step:
+      #
+      # - name: Publish saved review artifacts
+      #   if: always() && steps.clausura.outputs.sarif_exists == 'true'
+      #   env:
+      #     GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      #   run: |
+      #     clausura publish \
+      #       --sarif "${{ steps.clausura.outputs.sarif }}" \
+      #       --summary "${{ steps.clausura.outputs.summary }}" \
+      #       --review-event comment

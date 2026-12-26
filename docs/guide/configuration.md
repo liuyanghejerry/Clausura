@@ -579,10 +579,49 @@ clausura run [OPTIONS]
       --markdown <PATH>     Write a developer-friendly Markdown review report
       --baseline <PATH>     Filter out legacy findings matching a saved baseline JSON
       --write-baseline <P>  Write current findings as a baseline JSON file
+      --shard-cache-dir <P> Content-addressed shard cache directory across commits
+      --publish-review      Publish inline PR/MR review threads and update overview comment
+      --review-platform <P> Platform for --publish-review: auto (default), github, gitlab
+      --review-event <POL>  GitHub PR review event: comment (default), auto, request-changes, approve
+      --github-token <TOK>  Auth token override for --publish-review (prefer GITHUB_TOKEN / GITLAB_TOKEN env)
       --resume              Resume from last checkpoint
       --log-format <FMT>    Log format (json|pretty)        [default: json]
       --dry-run             Validate config and print execution plan
       --validate-config     Validate config and exit
+
+clausura check [OPTIONS]
+
+  -c, --config <PATH>       Config file path              [default: .clausura.yaml]
+      --staged              Review staged index changes only (`git diff --cached`)
+      --base <REF>          Review merge-base(REF, HEAD)..HEAD (conflicts with --staged)
+      --model <MODEL>       Override LLM model
+      --vendor <VENDOR>     Override LLM vendor
+      --api-key <KEY>       API key
+      --token-budget <N>    Token budget override
+      --timeout <SECS>      Timeout override
+      --max-iterations <N>  Max agent loop iterations
+      --workspace <PATH>    Workspace root                 [default: cwd]
+      --baseline <PATH>     Filter out legacy findings matching a saved baseline JSON
+      --output <PATH>       Optional SARIF output path (omitted by default to keep worktree clean)
+      --format <FMT>        Output format: text (default), markdown, json
+  -v, --verbose             Show detailed agent loop progress logs
+
+clausura publish [OPTIONS]
+
+      --sarif <PATH>              SARIF v2.1.0 report path
+      --summary <PATH>            Run summary JSON path
+      --platform <PLATFORM>       Target platform: auto (default), github, gitlab
+      --repo <REPO>               owner/repo (GitHub) or project ID / namespace/project (GitLab)
+      --pr <NUMBER>               Pull request number or merge request IID
+      --token <TOKEN>             Auth token (defaults to GITHUB_TOKEN / GH_TOKEN or GITLAB_TOKEN / GL_TOKEN)
+      --api-url <URL>             Base API URL override (GitHub Enterprise / self-hosted GitLab)
+      --commit <SHA>              Head commit SHA override
+      --base <REF>                Base ref/SHA for local git diff fallback
+      --workspace <PATH>          Workspace root [default: cwd]
+      --task-name <NAME>          Task display name in the overview comment header
+      --review-event <POLICY>     GitHub review event: comment (default), auto, request-changes, approve
+      --max-inline-comments <N>   Maximum new inline diff comments per run [default: 30]
+      --dry-run                   Preview classification and render overview Markdown without HTTP calls
 ```
 
 ### Snapshot management
@@ -618,6 +657,9 @@ clausura snapshot delete --thread <ID>                   Delete all checkpoints 
 | `CLAUSURA_SHELL_TIMEOUT` | `task.shell_timeout_secs` | `120` |
 | `CLAUSURA_MAX_ITERATIONS` | `task.max_iterations` | `10` |
 | `CLAUSURA_VERIFY` | `task.verify.enabled` | `1` |
+| `CLAUSURA_REVIEW_EVENT` | `--review-event` policy (`comment`, `auto`, `request-changes`, `approve`) | `comment` |
+| `GITHUB_TOKEN` / `GH_TOKEN` | GitHub auth token for `--publish-review` / `clausura publish` | `ghs_...` |
+| `GITLAB_TOKEN` / `GL_TOKEN` | GitLab auth token (`api` scope) for `--publish-review` / `clausura publish` | `glpat-...` |
 | `TYPESAFE_API_KEY` | Decision-model key for findings verification (see `task.verify`) | `apikey_...` |
 
 ## Next
