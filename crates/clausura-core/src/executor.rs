@@ -106,11 +106,13 @@ fn write_error_outputs(
     // the race with the overall timeout, or setup fails before the agent runs.
     let reason = report.incomplete_reason;
     if !skip_sarif_output {
-        if let Err(e) = SarifFormatter::write_to_file_with_status(
+        if let Err(e) = SarifFormatter::write_to_file_with_verdict(
             &report.findings,
             &config.output,
             true,
             Some(reason.map_or("execution_error", |r| r.as_str())),
+            Some(report.exit_code),
+            &report.violations,
         ) {
             eprintln!("Warning: Failed to write SARIF: {e}");
         }
@@ -608,10 +610,18 @@ pub async fn plan_sharding_preview(
 fn apply_suppression_and_baseline(
     config: &Config,
     mut findings: Vec<Finding>,
+    staged_only: bool,
 ) -> Result<Vec<Finding>, String> {
-    crate::suppression::sanitize_finding_suggestions(&config.workspace, &mut findings);
-    let (findings, suppressed) =
-        crate::suppression::apply_inline_suppressions(&config.workspace, findings);
+    crate::suppression::sanitize_finding_suggestions_with_mode(
+        &config.workspace,
+        &mut findings,
+        staged_only,
+    );
+    let (findings, suppressed) = crate::suppression::apply_inline_suppressions_with_mode(
+        &config.workspace,
+        findings,
+        staged_only,
+    );
     if !suppressed.is_empty() {
         eprintln!(
             "Suppressed {} finding(s) via inline clausura-ignore directives",
@@ -1319,10 +1329,11 @@ async fn execute_sharded_task_with_plan(
         Some(&workspace),
         Some(provider),
         budget.map(|b| (run_usage, b)),
+        false,
     )
     .await;
     let all_findings = [preflight_findings, verified_agent_findings].concat();
-    let all_findings = match apply_suppression_and_baseline(config, all_findings) {
+    let all_findings = match apply_suppression_and_baseline(config, all_findings, false) {
         Ok(f) => f,
         Err(e) => return execution_error(config, start, e, None),
     };
@@ -1357,11 +1368,13 @@ async fn execute_sharded_task_with_plan(
     }
 
     if !options.skip_sarif_output {
-        if let Err(e) = SarifFormatter::write_to_file_with_status(
+        if let Err(e) = SarifFormatter::write_to_file_with_verdict(
             &all_findings,
             &config.output,
             status == RunStatus::Incomplete,
             reason_code,
+            Some(exit_code),
+            &gate_result.violations,
         ) {
             eprintln!("Warning: Failed to write SARIF: {}", e);
         }
@@ -1753,13 +1766,15 @@ async fn execute_single_task(
         Some(&config.workspace),
         Some(provider),
         budget.map(|b| (run_usage, b)),
+        options.staged_only,
     )
     .await;
     let all_findings = [preflight_findings, verified_agent_findings].concat();
-    let all_findings = match apply_suppression_and_baseline(config, all_findings) {
-        Ok(f) => f,
-        Err(e) => return execution_error(config, start, e, None),
-    };
+    let all_findings =
+        match apply_suppression_and_baseline(config, all_findings, options.staged_only) {
+            Ok(f) => f,
+            Err(e) => return execution_error(config, start, e, None),
+        };
 
     let gate_result = RuleEngine::evaluate(&all_findings, &config.task.gating_rules);
     warn_ungated_high_severity(&gate_result);
@@ -1798,11 +1813,13 @@ async fn execute_single_task(
 
     let reason_code = agent_result.incomplete_reason.map(|r| r.as_str());
     if !options.skip_sarif_output {
-        if let Err(e) = SarifFormatter::write_to_file_with_status(
+        if let Err(e) = SarifFormatter::write_to_file_with_verdict(
             &all_findings,
             &config.output,
             agent_result.incomplete_reason.is_some(),
             reason_code,
+            Some(exit_code),
+            &gate_result.violations,
         ) {
             eprintln!("Warning: Failed to write SARIF: {}", e);
         }

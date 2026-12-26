@@ -162,18 +162,30 @@ impl FindingVerifier for LlmJudgeVerifier {
 /// Read up to `radius` lines before and after `finding.location` inside
 /// `workspace` (sandboxed — rejects paths escaping the workspace root).
 pub fn read_source_context(workspace: &Path, finding: &Finding, radius: usize) -> Option<String> {
+    read_source_context_with_mode(workspace, finding, radius, false)
+}
+
+/// Mode-aware variant of [`read_source_context`]: reads from the staged Git
+/// index (`:<path>`) when `staged_only` is `true`.
+pub fn read_source_context_with_mode(
+    workspace: &Path,
+    finding: &Finding,
+    radius: usize,
+    staged_only: bool,
+) -> Option<String> {
     let loc = finding.location.as_ref()?;
     if loc.line_start == 0 {
         return None;
     }
-    let canon_root = workspace.canonicalize().ok()?;
-    let rel = loc.file.trim().trim_start_matches("./").replace('\\', "/");
-    let full = canon_root.join(&rel).canonicalize().ok()?;
-    if !full.starts_with(&canon_root) {
-        return None;
-    }
-    let content = std::fs::read_to_string(full).ok()?;
-    let lines: Vec<&str> = content.lines().collect();
+    let canon_root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let lines = crate::suppression::read_source_lines_with_mode(
+        workspace,
+        &canon_root,
+        &loc.file,
+        staged_only,
+    )?;
     if lines.is_empty() {
         return None;
     }
@@ -279,7 +291,7 @@ pub async fn verify_findings_with_context(
     workspace: Option<&Path>,
     fallback_provider: Option<Arc<dyn Provider>>,
 ) -> (Vec<Finding>, Option<VerificationSummary>) {
-    verify_with_budget(config, findings, workspace, fallback_provider, None).await
+    verify_with_budget(config, findings, workspace, fallback_provider, None, false).await
 }
 
 pub(crate) async fn verify_with_budget(
@@ -288,6 +300,7 @@ pub(crate) async fn verify_with_budget(
     workspace: Option<&Path>,
     fallback_provider: Option<Arc<dyn Provider>>,
     meter: Option<(&crate::provider::UsageCounter, &crate::cost::Budget)>,
+    staged_only: bool,
 ) -> (Vec<Finding>, Option<VerificationSummary>) {
     if !config.enabled || findings.is_empty() {
         return (findings, None);
@@ -370,13 +383,14 @@ pub(crate) async fn verify_with_budget(
         }
     };
 
-    verify_with_verifier(
+    verify_with_verifier_and_mode(
         verifier,
         findings,
         config.threshold,
         config.max_findings,
         workspace,
         config.context_lines,
+        staged_only,
     )
     .await
 }
@@ -390,6 +404,27 @@ pub async fn verify_with_verifier(
     workspace: Option<&Path>,
     context_lines: usize,
 ) -> (Vec<Finding>, Option<VerificationSummary>) {
+    verify_with_verifier_and_mode(
+        verifier,
+        findings,
+        threshold,
+        max_findings,
+        workspace,
+        context_lines,
+        false,
+    )
+    .await
+}
+
+pub async fn verify_with_verifier_and_mode(
+    verifier: Arc<dyn FindingVerifier>,
+    findings: Vec<Finding>,
+    threshold: f64,
+    max_findings: usize,
+    workspace: Option<&Path>,
+    context_lines: usize,
+    staged_only: bool,
+) -> (Vec<Finding>, Option<VerificationSummary>) {
     if findings.is_empty() {
         return (findings, None);
     }
@@ -402,7 +437,10 @@ pub async fn verify_with_verifier(
 
     let contexts: Vec<Option<String>> = to_verify
         .iter()
-        .map(|f| workspace.and_then(|ws| read_source_context(ws, f, context_lines)))
+        .map(|f| {
+            workspace
+                .and_then(|ws| read_source_context_with_mode(ws, f, context_lines, staged_only))
+        })
         .collect();
 
     // Bounded-concurrency fan-out: window of CONCURRENCY in-flight calls.

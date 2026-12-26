@@ -2,11 +2,11 @@ use clausura_core::config::{Config, LogFormat};
 use clausura_core::executor::{execute_task_with_options, ExecutionOptions};
 use clausura_core::logging;
 use clausura_core::markdown::MarkdownFormatter;
-use clausura_core::types::{ExecutionReport, Finding, GateAction, RunStatus, Severity};
+use clausura_core::suppression::read_source_lines_with_mode;
+use clausura_core::types::{ExecutionReport, Finding, GateAction, RunStatus, Severity, Usage};
 use colored::*;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -136,13 +136,36 @@ pub async fn execute(args: CheckArgs) -> i32 {
     };
     config.baseline = args.baseline;
 
+    // Working-tree and `--staged` checks inspect uncommitted local edits, so
+    // committed-range sharding configured in `.clausura.yaml` must stay disabled
+    // unless `--base <REF>` was explicitly passed.
+    if args.base.is_none() {
+        config.task.sharding = None;
+    }
+
     // Fast pre-check for `--staged`: when the git index has zero staged changes,
-    // finish cleanly without burning model tokens (ideal for git pre-commit hooks).
+    // finish cleanly without burning model tokens (ideal for git pre-commit hooks)
+    // while still emitting valid output in the requested `--format`.
     if args.staged && staged_diff_is_empty(&workspace) {
         eprintln!(
             "{} No staged changes in index (`git diff --cached` is empty).",
             "✓ Passed".green().bold()
         );
+        let clean_report = ExecutionReport {
+            task_id: config.task.id.clone(),
+            exit_code: 0,
+            findings: Vec::new(),
+            cost_usd: Some(0.0),
+            token_usage: Usage::default(),
+            duration_ms: 0,
+            snapshot_id: None,
+            errors: Vec::new(),
+            violations: Vec::new(),
+            status: RunStatus::Complete,
+            incomplete_reason: None,
+            verification: None,
+        };
+        emit_check_output(out_fmt, &clean_report, &config.task.name, &workspace, true);
         return 0;
     }
 
@@ -192,13 +215,25 @@ pub async fn execute(args: CheckArgs) -> i32 {
     )
     .await;
 
+    emit_check_output(out_fmt, &report, &config.task.name, &workspace, args.staged);
+
+    report.exit_code as i32
+}
+
+fn emit_check_output(
+    out_fmt: OutputFormat,
+    report: &ExecutionReport,
+    task_name: &str,
+    workspace: &Path,
+    staged_only: bool,
+) {
     match out_fmt {
         OutputFormat::Text => {
-            let rendered = render_terminal_report(&report, &config.task.name, &workspace);
+            let rendered = render_terminal_report(report, task_name, workspace, staged_only);
             let _ = write!(io::stdout(), "{rendered}");
         }
         OutputFormat::Markdown => {
-            let md = MarkdownFormatter::render(&report, &config.task.name);
+            let md = MarkdownFormatter::render(report, task_name);
             let _ = write!(io::stdout(), "{md}");
         }
         OutputFormat::Json => {
@@ -220,8 +255,6 @@ pub async fn execute(args: CheckArgs) -> i32 {
             }
         }
     }
-
-    report.exit_code as i32
 }
 
 fn staged_diff_is_empty(workspace: &Path) -> bool {
@@ -239,6 +272,7 @@ pub fn render_terminal_report(
     report: &ExecutionReport,
     task_name: &str,
     workspace: &Path,
+    staged_only: bool,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out);
@@ -357,15 +391,13 @@ pub fn render_terminal_report(
             if let (Some(loc), Some(suggestion)) = (&f.location, &f.suggestion) {
                 if loc.line_start >= 1 && !suggestion.trim().is_empty() {
                     let rel = loc.file.trim().trim_start_matches("./").replace('\\', "/");
-                    let lines_opt = file_cache.entry(rel.clone()).or_insert_with(|| {
-                        let full = canonical_root.join(&rel);
-                        let canon = full.canonicalize().ok()?;
-                        if !canon.starts_with(&canonical_root) {
-                            return None;
-                        }
-                        fs::read_to_string(canon)
-                            .ok()
-                            .map(|c| c.lines().map(str::to_string).collect())
+                    let lines_opt = file_cache.entry(rel).or_insert_with(|| {
+                        read_source_lines_with_mode(
+                            workspace,
+                            &canonical_root,
+                            &loc.file,
+                            staged_only,
+                        )
                     });
 
                     let _ = writeln!(out, "        {}", "Suggested fix:".dimmed());
@@ -418,7 +450,8 @@ fn severity_rank(s: &Severity) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clausura_core::types::{Location, RuleViolation, Usage};
+    use clausura_core::types::{Location, RuleViolation};
+    use std::fs;
     use uuid::Uuid;
 
     #[test]
@@ -472,7 +505,7 @@ mod tests {
             verification: None,
         };
 
-        let text = render_terminal_report(&report, "rust-review", tmp.path());
+        let text = render_terminal_report(&report, "rust-review", tmp.path(), false);
         assert!(text.contains("Gate violated"));
         assert!(text.contains("sql-injection"));
         assert!(text.contains("src/db.rs:2"));

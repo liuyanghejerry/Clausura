@@ -295,6 +295,7 @@ impl Default for ToolRegistry {
 pub struct ReadFileTool {
     workspace_root: PathBuf,
     max_inline_bytes: usize,
+    staged_only: bool,
 }
 
 /// Resolve a path relative to the workspace root, enforcing sandbox restrictions.
@@ -336,7 +337,15 @@ impl ReadFileTool {
         Self {
             workspace_root: canonical_root,
             max_inline_bytes: MAX_OUTPUT_BYTES,
+            staged_only: false,
         }
+    }
+
+    /// Read repository files from the staged Git index (`:<path>`) instead of
+    /// the working tree (preserving disk reads for `.clausura/` archive/spill files).
+    pub fn with_staged_only(mut self, staged_only: bool) -> Self {
+        self.staged_only = staged_only;
+        self
     }
 
     /// Inherit the dynamic inline byte cap from the spill store when present.
@@ -360,7 +369,11 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        "Read the contents of a file. Path is relative to the workspace root."
+        if self.staged_only {
+            "Read the staged contents of a file from the Git index (:<path>). Path is relative to the workspace root."
+        } else {
+            "Read the contents of a file. Path is relative to the workspace root."
+        }
     }
 
     fn parameters(&self) -> Value {
@@ -388,7 +401,6 @@ impl Tool for ReadFileTool {
         let path_str = args["path"]
             .as_str()
             .ok_or_else(|| ToolError::ExecutionFailed("Missing 'path' argument".into()))?;
-        let resolved = self.resolve_path(path_str)?;
 
         let offset = args["offset"].as_u64().unwrap_or(1) as usize;
         let limit = args["limit"].as_u64().map(|l| l as usize);
@@ -396,6 +408,44 @@ impl Tool for ReadFileTool {
         if limit == Some(0) {
             return Ok(String::new());
         }
+
+        let clean_rel = crate::suppression::normalize_relative_repo_path(path_str);
+        let is_internal_archive = clean_rel
+            .as_deref()
+            .is_some_and(|p| p == ".clausura" || p.starts_with(".clausura/"));
+
+        if self.staged_only && !is_internal_archive {
+            let rel = clean_rel.ok_or_else(|| {
+                ToolError::SandboxViolation(format!("Invalid workspace-relative path: {path_str}"))
+            })?;
+            let spec = format!(":{rel}");
+            let out = tokio::process::Command::new("git")
+                .current_dir(&self.workspace_root)
+                .args(["show", &spec])
+                .output()
+                .await
+                .map_err(|e| ToolError::ExecutionFailed(format!("Git error: {e}")))?;
+            if !out.status.success() {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "File not found in staged Git index: {path_str}"
+                )));
+            }
+            let content = String::from_utf8_lossy(&out.stdout);
+            let max_take = limit.unwrap_or(MAX_OUTPUT_LINES + 1);
+            let result_lines: Vec<&str> = content
+                .lines()
+                .skip(offset.saturating_sub(1))
+                .take(max_take)
+                .collect();
+            return Ok(truncate_read_file_output(
+                result_lines.join("\n"),
+                path_str,
+                offset,
+                self.max_inline_bytes,
+            ));
+        }
+
+        let resolved = self.resolve_path(path_str)?;
 
         let file = tokio::fs::File::open(&resolved)
             .await
@@ -1598,7 +1648,11 @@ pub(crate) fn default_tools_with_mode(
     staged_only: bool,
 ) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    registry.register(ReadFileTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
+    let mut read_file = ReadFileTool::new(workspace_root.clone()).with_spill_maybe(spill.clone());
+    if staged_only && review_range.is_none() {
+        read_file = read_file.with_staged_only(true);
+    }
+    registry.register(read_file);
     let mut git_diff = GitDiffTool::new(workspace_root.clone()).with_spill_maybe(spill.clone());
     if let Some(range) = review_range {
         git_diff = git_diff.with_review_range(range.clone());

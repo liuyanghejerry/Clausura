@@ -1,7 +1,20 @@
-use crate::types::{Finding, Location, Severity};
+use crate::types::{Finding, Location, RuleViolation, Severity};
 use std::fs;
 use std::path::Path;
 use uuid::Uuid;
+
+/// Parsed contents of a Clausura SARIF v2.1.0 artifact.
+#[derive(Debug, Clone)]
+pub struct ParsedSarifReport {
+    pub findings: Vec<Finding>,
+    pub incomplete: bool,
+    pub incomplete_reason: Option<String>,
+    /// Authoritative gate exit code when recorded by Clausura (`runs[0].properties.clausura.exitCode`).
+    /// `None` for external or legacy SARIF files that do not embed a gate verdict.
+    pub exit_code: Option<u32>,
+    /// Authoritative rule violations when recorded by Clausura.
+    pub violations: Vec<RuleViolation>,
+}
 
 /// SARIF v2.1.0 output formatter.
 pub struct SarifFormatter;
@@ -22,7 +35,19 @@ impl SarifFormatter {
         incomplete: bool,
         reason: Option<&str>,
     ) -> Result<String, serde_json::Error> {
-        let sarif = Self::build_sarif(findings, incomplete, reason);
+        let sarif = Self::build_sarif(findings, incomplete, reason, None, &[]);
+        serde_json::to_string_pretty(&sarif)
+    }
+
+    /// Convert findings and authoritative gate verdict metadata to SARIF JSON.
+    pub fn to_string_with_verdict(
+        findings: &[Finding],
+        incomplete: bool,
+        reason: Option<&str>,
+        exit_code: Option<u32>,
+        violations: &[RuleViolation],
+    ) -> Result<String, serde_json::Error> {
+        let sarif = Self::build_sarif(findings, incomplete, reason, exit_code, violations);
         serde_json::to_string_pretty(&sarif)
     }
 
@@ -42,12 +67,27 @@ impl SarifFormatter {
         incomplete: bool,
         reason: Option<&str>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        Self::write_to_file_with_verdict(findings, path, incomplete, reason, None, &[])
+    }
+
+    /// Write SARIF output including the authoritative Clausura gate `exit_code`
+    /// and `violations` so standalone `clausura publish --sarif` preserves exact
+    /// gating decisions without guessing from finding severities.
+    pub fn write_to_file_with_verdict(
+        findings: &[Finding],
+        path: &Path,
+        incomplete: bool,
+        reason: Option<&str>,
+        exit_code: Option<u32>,
+        violations: &[RuleViolation],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let content = Self::to_string_with_status(findings, incomplete, reason)?;
+        let content =
+            Self::to_string_with_verdict(findings, incomplete, reason, exit_code, violations)?;
         fs::write(path, content)?;
         Ok(())
     }
@@ -56,6 +96,8 @@ impl SarifFormatter {
         findings: &[Finding],
         incomplete: bool,
         reason: Option<&str>,
+        exit_code: Option<u32>,
+        violations: &[RuleViolation],
     ) -> serde_json::Value {
         let results: Vec<serde_json::Value> =
             findings.iter().map(Self::finding_to_result).collect();
@@ -90,6 +132,13 @@ impl SarifFormatter {
                     "incompleteReason": reason.unwrap_or("incomplete")
                 }
             }]);
+        }
+
+        if let Some(code) = exit_code {
+            run["properties"]["clausura"] = serde_json::json!({
+                "exitCode": code,
+                "violations": violations,
+            });
         }
 
         let ci = crate::ci::context();
@@ -184,6 +233,13 @@ impl SarifFormatter {
     /// Reconstruct findings and incomplete status from a Clausura SARIF v2.1.0
     /// document (used by `clausura publish` when publishing from saved artifacts).
     pub fn parse_report(sarif_json: &str) -> Result<(Vec<Finding>, bool, Option<String>), String> {
+        let parsed = Self::parse_full_report(sarif_json)?;
+        Ok((parsed.findings, parsed.incomplete, parsed.incomplete_reason))
+    }
+
+    /// Reconstruct findings, incomplete status, and authoritative gate verdict
+    /// (when recorded under `runs[0].properties.clausura`) from SARIF JSON.
+    pub fn parse_full_report(sarif_json: &str) -> Result<ParsedSarifReport, String> {
         let root: serde_json::Value =
             serde_json::from_str(sarif_json).map_err(|e| format!("Invalid SARIF JSON: {e}"))?;
         let run = root
@@ -205,7 +261,7 @@ impl SarifFormatter {
                 .and_then(|v| v.as_bool())
                 == Some(false);
 
-        let reason = run
+        let incomplete_reason = run
             .get("invocations")
             .and_then(|inv| inv.as_array())
             .and_then(|arr| arr.first())
@@ -213,6 +269,16 @@ impl SarifFormatter {
             .and_then(|p| p.get("incompleteReason"))
             .and_then(|v| v.as_str())
             .map(str::to_string);
+
+        let clausura_props = run.get("properties").and_then(|p| p.get("clausura"));
+        let exit_code = clausura_props
+            .and_then(|c| c.get("exitCode"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        let violations: Vec<RuleViolation> = clausura_props
+            .and_then(|c| c.get("violations"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
 
         let mut findings = Vec::new();
         if let Some(results) = run.get("results").and_then(|r| r.as_array()) {
@@ -306,7 +372,13 @@ impl SarifFormatter {
             }
         }
 
-        Ok((findings, incomplete, reason))
+        Ok(ParsedSarifReport {
+            findings,
+            incomplete,
+            incomplete_reason,
+            exit_code,
+            violations,
+        })
     }
 }
 

@@ -1351,7 +1351,10 @@ pub(crate) fn dedup_findings(findings: Vec<Finding>) -> Vec<Finding> {
             if existing.evidence.trim().is_empty() && !candidate.evidence.trim().is_empty() {
                 existing.evidence = candidate.evidence;
             }
-            if existing.suggestion.is_none() && candidate.suggestion.is_some() {
+            if existing.suggestion.is_none()
+                && candidate.suggestion.is_some()
+                && locations_have_exact_same_span(&existing.location, &candidate.location)
+            {
                 existing.suggestion = candidate.suggestion;
             }
             if candidate.severity > existing.severity {
@@ -1366,6 +1369,32 @@ pub(crate) fn dedup_findings(findings: Vec<Finding>) -> Vec<Finding> {
 
 fn normalize_file_path(path: &str) -> &str {
     path.trim().trim_start_matches("./")
+}
+
+fn locations_have_exact_same_span(
+    a: &Option<crate::types::Location>,
+    b: &Option<crate::types::Location>,
+) -> bool {
+    let (Some(la), Some(lb)) = (a, b) else {
+        return false;
+    };
+    if la.line_start == 0 || lb.line_start == 0 {
+        return false;
+    }
+    if normalize_file_path(&la.file).replace('\\', "/")
+        != normalize_file_path(&lb.file).replace('\\', "/")
+    {
+        return false;
+    }
+    let a_span = (
+        la.line_start.min(la.line_end),
+        la.line_start.max(la.line_end),
+    );
+    let b_span = (
+        lb.line_start.min(lb.line_end),
+        lb.line_start.max(lb.line_end),
+    );
+    a_span == b_span
 }
 
 fn normalize_message(msg: &str) -> String {
@@ -4474,5 +4503,41 @@ mod tests {
             *provider.modes.lock().unwrap(),
             vec!["with_tools", "with_tools", "without_tool_calls"]
         );
+    }
+
+    #[test]
+    fn test_dedup_findings_only_backfills_suggestion_for_exact_same_line_span() {
+        use crate::types::Location;
+        let mk = |start: u32, end: u32, suggestion: Option<&str>| Finding {
+            id: uuid::Uuid::new_v4(),
+            rule_id: "sql-injection".into(),
+            severity: Severity::Error,
+            message: "SQL injection".into(),
+            location: Some(Location {
+                file: "src/db.rs".into(),
+                line_start: start,
+                line_end: end,
+                column_start: 1,
+                column_end: 1,
+            }),
+            evidence: "SELECT".into(),
+            suggestion: suggestion.map(str::to_string),
+        };
+
+        // Adjacent line 10 vs line 11 match as duplicate findings, so they
+        // collapse to 1 finding, but line 11's fix must NOT replace line 10!
+        let adjacent = dedup_findings(vec![mk(10, 10, None), mk(11, 11, Some("line_11_fix();"))]);
+        assert_eq!(adjacent.len(), 1);
+        assert!(adjacent[0].suggestion.is_none());
+
+        // Partial overlap 10..=11 vs 10..=12 must also NOT backfill a mismatched span fix.
+        let partial = dedup_findings(vec![mk(10, 11, None), mk(10, 12, Some("three_lines();"))]);
+        assert_eq!(partial.len(), 1);
+        assert!(partial[0].suggestion.is_none());
+
+        // Identical span 10..=11 DOES backfill missing suggestion.
+        let exact = dedup_findings(vec![mk(10, 11, None), mk(10, 11, Some("exact_fix();"))]);
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].suggestion.as_deref(), Some("exact_fix();"));
     }
 }

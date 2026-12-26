@@ -231,9 +231,13 @@ fn test_check_staged_fast_passes_on_empty_index_without_polluting_worktree() {
             "--workspace",
             root.to_str().unwrap(),
             "--staged",
+            "--format",
+            "json",
         ])
         .assert()
         .success()
+        .stdout(predicate::str::contains("\"status\": \"complete\""))
+        .stdout(predicate::str::contains("\"findings_count\": 0"))
         .stderr(predicate::str::contains("No staged changes"));
 
     assert!(
@@ -347,4 +351,62 @@ fn test_publish_dry_run_reconstructs_sarif_fixes_and_overview() {
         .stdout(predicate::str::contains("<!-- clausura-review -->"))
         .stdout(predicate::str::contains("```suggestion"))
         .stderr(predicate::str::contains("1 inline-eligible"));
+
+    // Without `--summary` or embedded Clausura gate metadata, `--review-event auto`
+    // must fail closed rather than guessing pass/fail from finding severities.
+    Command::cargo_bin("clausura")
+        .unwrap()
+        .args([
+            "publish",
+            "--sarif",
+            sarif_path.to_str().unwrap(),
+            "--platform",
+            "github",
+            "--workspace",
+            root.to_str().unwrap(),
+            "--review-event",
+            "auto",
+            "--dry-run",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("Gate verdict is absent"));
+}
+
+#[test]
+fn test_plain_check_bypasses_configured_sharding_base() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join(".clausura.yaml"),
+        r#"version: "1"
+task:
+  name: wt-check
+  model: gpt-5.4-mini
+  vendor: openai
+  prompt_template: "Review working tree"
+  sharding:
+    mode: always
+    base: origin/nonexistent-sharding-branch
+"#,
+    )
+    .unwrap();
+
+    // Plain `clausura check` (without `--base`) must NOT attempt to resolve
+    // `sharding.base` ("origin/nonexistent-sharding-branch"); with no API key it
+    // reaches the single-task provider auth check instead of failing in sharding setup.
+    Command::cargo_bin("clausura")
+        .unwrap()
+        .env_remove("CLAUSURA_API_KEY")
+        .args([
+            "check",
+            "--config",
+            root.join(".clausura.yaml").to_str().unwrap(),
+            "--workspace",
+            root.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("Checking working tree"))
+        .stderr(predicate::str::contains("Sharding setup error").not());
 }
