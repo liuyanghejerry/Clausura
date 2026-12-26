@@ -8,6 +8,12 @@ args=(run --config "$INPUT_CONFIG" --output "$report_dir/output.sarif" --summary
 if [[ -n "${INPUT_BASE:-}" ]]; then args+=(--base "$INPUT_BASE"); fi
 if [[ -n "${INPUT_BASELINE:-}" ]]; then args+=(--baseline "$INPUT_BASELINE"); fi
 if [[ -n "${INPUT_SHARD_CACHE_DIR:-}" ]]; then args+=(--shard-cache-dir "$INPUT_SHARD_CACHE_DIR"); fi
+if [[ "${INPUT_POST_PR_COMMENT:-false}" == "true" ]]; then
+  args+=(--publish-review --review-event "${INPUT_REVIEW_EVENT:-comment}")
+  if [[ -n "${INPUT_GITHUB_TOKEN:-}" ]]; then
+    export GITHUB_TOKEN="$INPUT_GITHUB_TOKEN"
+  fi
+fi
 # Omitted Action inputs must not mask the caller's YAML or environment values.
 if [[ -n "${INPUT_API_KEY:-}" ]]; then export CLAUSURA_API_KEY="$INPUT_API_KEY"; fi
 if [[ -n "${INPUT_MODEL:-}" ]]; then export CLAUSURA_MODEL="$INPUT_MODEL"; fi
@@ -44,44 +50,4 @@ else
     printf 'The JSON summary contains findings count, token usage and completion status. '
     printf 'Setup/configuration errors may only produce an execution log and exit code.\n'
   } >> "$GITHUB_STEP_SUMMARY"
-fi
-
-if [[ "${INPUT_POST_PR_COMMENT:-false}" == "true" && -s "$report_dir/summary.md" && -n "${INPUT_GITHUB_TOKEN:-}" && -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_EVENT_PATH:-}" ]]; then
-  python3 - "$report_dir/summary.md" <<'PY' || echo "Warning: failed to post PR comment" >&2
-import json, os, sys, urllib.request
-
-body_text = open(sys.argv[1], encoding="utf-8").read()
-event = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))
-pr_num = (event.get("pull_request") or {}).get("number")
-if not pr_num:
-    sys.exit(0)
-
-repo = os.environ["GITHUB_REPOSITORY"]
-token = os.environ["INPUT_GITHUB_TOKEN"]
-api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-marker = "<!-- clausura-review -->"
-headers = {
-    "Authorization": f"Bearer {token}",
-    "Accept": "application/vnd.github+json",
-    "Content-Type": "application/json",
-    "User-Agent": "clausura-action",
-}
-
-def request(method, url, payload=None):
-    data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode())
-
-existing = None
-for page in range(1, 11):
-    comments = request("GET", f"{api}/repos/{repo}/issues/{pr_num}/comments?per_page=100&page={page}")
-    existing = next((c["id"] for c in comments if marker in (c.get("body") or "")), None)
-    if existing or len(comments) < 100:
-        break
-if existing:
-    request("PATCH", f"{api}/repos/{repo}/issues/comments/{existing}", {"body": body_text})
-else:
-    request("POST", f"{api}/repos/{repo}/issues/{pr_num}/comments", {"body": body_text})
-PY
 fi

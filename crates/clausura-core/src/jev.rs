@@ -501,6 +501,7 @@ mod tests {
             message: format!("issue in {rule_id}"),
             location: None,
             evidence: "evidence".into(),
+            suggestion: None,
         }
     }
 

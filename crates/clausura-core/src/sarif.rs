@@ -1,6 +1,7 @@
-use crate::types::{Finding, Severity};
+use crate::types::{Finding, Location, Severity};
 use std::fs;
 use std::path::Path;
+use uuid::Uuid;
 
 /// SARIF v2.1.0 output formatter.
 pub struct SarifFormatter;
@@ -128,6 +129,12 @@ impl SarifFormatter {
             }
         });
 
+        if !finding.evidence.trim().is_empty() {
+            result["properties"] = serde_json::json!({
+                "evidence": finding.evidence
+            });
+        }
+
         if let Some(loc) = &finding.location {
             let mut physical = serde_json::json!({
                 "artifactLocation": {
@@ -137,10 +144,34 @@ impl SarifFormatter {
             // SARIF v2.1.0 requires `startLine >= 1` and `endLine >= startLine`.
             // File-level findings (`line_start == 0`) omit `region` cleanly.
             if loc.line_start >= 1 {
+                let end_line = loc.line_end.max(loc.line_start);
                 physical["region"] = serde_json::json!({
                     "startLine": loc.line_start,
-                    "endLine": loc.line_end.max(loc.line_start)
+                    "endLine": end_line
                 });
+                if let Some(ref suggestion) = finding.suggestion {
+                    if !suggestion.trim().is_empty() {
+                        result["fixes"] = serde_json::json!([{
+                            "description": {
+                                "text": "Apply suggested fix"
+                            },
+                            "artifactChanges": [{
+                                "artifactLocation": {
+                                    "uri": loc.file
+                                },
+                                "replacements": [{
+                                    "deletedRegion": {
+                                        "startLine": loc.line_start,
+                                        "endLine": end_line
+                                    },
+                                    "insertedContent": {
+                                        "text": format!("{suggestion}\n")
+                                    }
+                                }]
+                            }]
+                        }]);
+                    }
+                }
             }
             result["locations"] = serde_json::json!([{
                 "physicalLocation": physical
@@ -148,6 +179,134 @@ impl SarifFormatter {
         }
 
         result
+    }
+
+    /// Reconstruct findings and incomplete status from a Clausura SARIF v2.1.0
+    /// document (used by `clausura publish` when publishing from saved artifacts).
+    pub fn parse_report(sarif_json: &str) -> Result<(Vec<Finding>, bool, Option<String>), String> {
+        let root: serde_json::Value =
+            serde_json::from_str(sarif_json).map_err(|e| format!("Invalid SARIF JSON: {e}"))?;
+        let run = root
+            .get("runs")
+            .and_then(|r| r.as_array())
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| "SARIF document contains no runs[0] entry".to_string())?;
+
+        let incomplete = run
+            .get("properties")
+            .and_then(|p| p.get("incomplete"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || run
+                .get("invocations")
+                .and_then(|inv| inv.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|i| i.get("executionSuccessful"))
+                .and_then(|v| v.as_bool())
+                == Some(false);
+
+        let reason = run
+            .get("invocations")
+            .and_then(|inv| inv.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|i| i.get("properties"))
+            .and_then(|p| p.get("incompleteReason"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let mut findings = Vec::new();
+        if let Some(results) = run.get("results").and_then(|r| r.as_array()) {
+            for res in results {
+                let rule_id = res
+                    .get("ruleId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let severity = match res
+                    .get("level")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("warning")
+                {
+                    "error" => Severity::Error,
+                    "warning" => Severity::Warning,
+                    "note" => Severity::Info,
+                    "none" => Severity::Hint,
+                    _ => Severity::Warning,
+                };
+                let message = res
+                    .get("message")
+                    .and_then(|m| m.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let evidence = res
+                    .get("properties")
+                    .and_then(|p| p.get("evidence"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                let location = res
+                    .get("locations")
+                    .and_then(|l| l.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|l| l.get("physicalLocation"))
+                    .and_then(|phys| {
+                        let file = phys
+                            .get("artifactLocation")
+                            .and_then(|a| a.get("uri"))
+                            .and_then(|u| u.as_str())?
+                            .to_string();
+                        let (line_start, line_end) = match phys.get("region") {
+                            Some(reg) => {
+                                let s = reg.get("startLine").and_then(|v| v.as_u64()).unwrap_or(0)
+                                    as u32;
+                                let e = reg
+                                    .get("endLine")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(s as u64)
+                                    as u32;
+                                (s, e.max(s))
+                            }
+                            None => (0, 0),
+                        };
+                        Some(Location {
+                            file,
+                            line_start,
+                            line_end,
+                            column_start: 1,
+                            column_end: 1,
+                        })
+                    });
+
+                let suggestion = res
+                    .get("fixes")
+                    .and_then(|f| f.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|fix| fix.get("artifactChanges"))
+                    .and_then(|ac| ac.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| c.get("replacements"))
+                    .and_then(|rep| rep.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|r| r.get("insertedContent"))
+                    .and_then(|ic| ic.get("text"))
+                    .and_then(|t| t.as_str())
+                    .and_then(crate::suppression::clean_suggestion_text);
+
+                findings.push(Finding {
+                    id: Uuid::new_v4(),
+                    rule_id,
+                    severity,
+                    message,
+                    location,
+                    evidence,
+                    suggestion,
+                });
+            }
+        }
+
+        Ok((findings, incomplete, reason))
     }
 }
 
@@ -175,6 +334,7 @@ mod tests {
                 None
             },
             evidence: "evidence text".into(),
+            suggestion: None,
         }
     }
 
@@ -313,6 +473,7 @@ mod tests {
                 column_end: 0,
             }),
             evidence: "SELECT *".into(),
+            suggestion: None,
         };
         let inverted = Finding {
             id: Uuid::new_v4(),
@@ -327,6 +488,7 @@ mod tests {
                 column_end: 1,
             }),
             evidence: "SELECT 1".into(),
+            suggestion: None,
         };
 
         let sarif = SarifFormatter::to_string(&[file_level, inverted]).unwrap();
@@ -357,6 +519,40 @@ mod tests {
         assert_eq!(
             r1["locations"][0]["physicalLocation"]["region"]["endLine"],
             20
+        );
+    }
+
+    #[test]
+    fn test_sarif_fixes_emission_and_parse_report_roundtrip() {
+        let mut f = make_finding(Severity::Error, true);
+        f.suggestion = Some("    let safe = sanitize(input);".into());
+        let sarif =
+            SarifFormatter::to_string_with_status(std::slice::from_ref(&f), true, Some("timeout"))
+                .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&sarif).unwrap();
+        let fix = &parsed["runs"][0]["results"][0]["fixes"][0];
+        assert_eq!(fix["description"]["text"], "Apply suggested fix");
+        let rep = &fix["artifactChanges"][0]["replacements"][0];
+        assert_eq!(rep["deletedRegion"]["startLine"], 10);
+        assert_eq!(rep["deletedRegion"]["endLine"], 12);
+        assert_eq!(
+            rep["insertedContent"]["text"],
+            "    let safe = sanitize(input);\n"
+        );
+
+        let (roundtrip, incomplete, reason) = SarifFormatter::parse_report(&sarif).unwrap();
+        assert!(incomplete);
+        assert_eq!(reason.as_deref(), Some("timeout"));
+        assert_eq!(roundtrip.len(), 1);
+        assert_eq!(roundtrip[0].rule_id, "TEST");
+        assert_eq!(roundtrip[0].evidence, "evidence text");
+        assert_eq!(
+            roundtrip[0].suggestion.as_deref(),
+            Some("    let safe = sanitize(input);")
+        );
+        assert_eq!(
+            crate::suppression::finding_fingerprint(&roundtrip[0]),
+            crate::suppression::finding_fingerprint(&f)
         );
     }
 }

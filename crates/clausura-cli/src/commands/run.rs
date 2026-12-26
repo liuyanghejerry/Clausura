@@ -1,6 +1,7 @@
 use clausura_core::config::{Config, LogFormat};
 use clausura_core::executor::execute_task;
 use clausura_core::logging;
+use clausura_core::publish::{publish_review, PublishOptions, ReviewEventPolicy, ReviewPlatform};
 use colored::*;
 use std::path::PathBuf;
 
@@ -73,6 +74,22 @@ pub struct RunArgs {
     /// Content-addressed shard cache directory (reuses unchanged shard results across commits)
     #[arg(long)]
     pub shard_cache_dir: Option<PathBuf>,
+
+    /// Publish inline PR/MR review threads and update the overview comment after running
+    #[arg(long)]
+    pub publish_review: bool,
+
+    /// Platform for --publish-review: auto, github, or gitlab
+    #[arg(long, default_value = "auto")]
+    pub review_platform: String,
+
+    /// GitHub PR review event policy: comment (default), auto, request-changes, or approve
+    #[arg(long)]
+    pub review_event: Option<String>,
+
+    /// Auth token for --publish-review (defaults to GITHUB_TOKEN or GITLAB_TOKEN)
+    #[arg(long)]
+    pub github_token: Option<String>,
 
     /// Resume from last checkpoint
     #[arg(long)]
@@ -154,6 +171,31 @@ pub async fn execute(args: RunArgs) -> i32 {
             sh.cache_dir = Some(dir);
         }
     }
+
+    let review_platform = match ReviewPlatform::parse(&args.review_platform) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{} {e}", "Error:".red().bold());
+            return 3;
+        }
+    };
+    let raw_review_event = args
+        .review_event
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("CLAUSURA_REVIEW_EVENT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "comment".to_string());
+    let review_event = match ReviewEventPolicy::parse(&raw_review_event) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{} {e}", "Error:".red().bold());
+            return 3;
+        }
+    };
 
     if args.validate_config {
         step(2, total_steps, "Validating configuration...");
@@ -331,6 +373,47 @@ pub async fn execute(args: RunArgs) -> i32 {
     if !report.errors.is_empty() {
         for err in &report.errors {
             eprintln!("  {} {}", "Error:".red(), err);
+        }
+    }
+
+    if args.publish_review {
+        let pub_opts = PublishOptions {
+            platform: review_platform,
+            token: args.github_token,
+            base_ref: args
+                .base
+                .clone()
+                .or_else(|| config.review_range.as_ref().map(|(b, _)| b.clone())),
+            commit_sha: config.review_range.as_ref().map(|(_, h)| h.clone()),
+            workspace: config.workspace.clone(),
+            task_name: config.task.name.clone(),
+            event_policy: review_event,
+            ..Default::default()
+        };
+        match publish_review(&report, &pub_opts).await {
+            Ok(outcome) => {
+                eprintln!(
+                    "  {} {} new inline, {} existing skipped, {} resolved ({})",
+                    "Published:".green().bold(),
+                    outcome.posted_inline,
+                    outcome.skipped_existing,
+                    outcome.resolved_stale,
+                    if outcome.updated_overview {
+                        "overview updated"
+                    } else if outcome.created_overview {
+                        "overview created"
+                    } else {
+                        "dry-run"
+                    }
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "  {} Failed to publish PR/MR review: {}",
+                    "Warning:".yellow().bold(),
+                    err
+                );
+            }
         }
     }
 

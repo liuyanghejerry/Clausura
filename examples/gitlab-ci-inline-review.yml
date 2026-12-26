@@ -1,0 +1,36 @@
+# GitLab CI Merge Request pipeline example with inline MR Discussions and
+# multi-line one-click suggested fixes (```suggestion:-N+0).
+#
+# Prerequisites in GitLab CI/CD Variables:
+#   - LLM_API_KEY: API key for your configured LLM provider (masked)
+#   - CL_MR_REVIEW_TOKEN: Project/Group Access Token with `api` scope so Clausura
+#     can create/resolve MR discussions and update the overview note
+
+clausura-review:
+  image: ghcr.io/liuyanghejerry/clausura:latest
+  stage: test
+  variables:
+    GIT_DEPTH: "0"
+    CLAUSURA_API_KEY: $LLM_API_KEY
+    GITLAB_TOKEN: $CL_MR_REVIEW_TOKEN
+    CLAUSURA_MODEL: "gpt-5.4-mini"
+    CLAUSURA_MAX_COST_USD: "0.50"
+  script:
+    # One-step review + inline MR discussion publishing:
+    - clausura run
+        --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+        --output clausura-output.sarif
+        --summary clausura-summary.json
+        --markdown clausura-review.md
+        --publish-review
+    # Or run `clausura publish` separately from saved artifacts:
+    # - clausura publish --sarif clausura-output.sarif --summary clausura-summary.json --platform gitlab
+  artifacts:
+    when: always
+    paths:
+      - clausura-output.sarif
+      - clausura-summary.json
+      - clausura-review.md
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"

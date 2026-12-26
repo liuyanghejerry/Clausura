@@ -171,10 +171,21 @@ export CLAUSURA_API_KEY=sk-...
 
 The API key is never read from the YAML config file. It must come from this environment variable or the `--api-key` CLI flag.
 
-### 3. Run the task
+### 3. Run locally or in CI
+
+Check changes interactively in your terminal (colored findings + `- / +` fix diff previews, without writing `clausura-output.sarif` into your working tree):
+
+```bash
+clausura check                      # uncommitted working-tree changes
+clausura check --staged             # staged index changes (ideal for pre-commit hooks)
+clausura check --base origin/main   # committed branch changes before pushing
+```
+
+Run the deterministic CI gate (writes SARIF, optional summary JSON / Markdown, and optionally publishes inline PR/MR review threads):
 
 ```bash
 clausura run
+clausura run --base origin/main --summary summary.json --publish-review
 ```
 
 ### 4. Validate config without running
@@ -423,6 +434,7 @@ Use provider-side limits for a hard billing ceiling.
 | `CLAUSURA_SHELL_TIMEOUT` | `task.shell_timeout_secs` |
 | `CLAUSURA_MAX_ITERATIONS` | `task.max_iterations` |
 | `CLAUSURA_VERIFY`   | `task.verify.enabled` |
+| `CLAUSURA_REVIEW_EVENT` | `--review-event` policy (`comment`, `auto`, `request-changes`, `approve`) |
 | `TYPESAFE_API_KEY`  | Decision-model key for findings verification (not a Clausura override) |
 
 Config loading priority: YAML file < CLI flags < environment variables. Empty model, vendor, and API-key overrides are ignored. When `vendor.api_key_env` is configured, its nonempty value takes precedence over `CLAUSURA_API_KEY`, then `--api-key`.
@@ -447,10 +459,55 @@ clausura run [OPTIONS]
       --markdown <PATH>     Developer-friendly Markdown review report (GitHub Step Summary / PR comment)
       --baseline <PATH>     Filter out legacy findings matching a saved baseline JSON
       --write-baseline <P>  Write current findings as a baseline JSON file
+      --shard-cache-dir <P> Content-addressed shard cache directory across commits
+      --publish-review      Publish inline PR/MR review threads (with suggested fixes) and update overview comment
+      --review-event <POL>  GitHub PR review event: comment (default), auto, request-changes, approve
       --resume              Resume from last checkpoint
       --log-format <FMT>    Log format (json|pretty)   [default: json]
       --dry-run             Validate config and print the execution plan
       --validate-config     Validate config and exit
+```
+
+Interactive local self-check (colored terminal output + inline fix diff previews, without writing `clausura-output.sarif` unless `--output` is passed):
+
+```
+clausura check [OPTIONS]
+
+  -c, --config <PATH>       Config file path          [default: .clausura.yaml]
+      --staged              Review staged changes only (`git diff --cached`; fast-passes if empty)
+      --base <REF>          Review merge-base(REF, HEAD)..HEAD (conflicts with --staged)
+      --model <MODEL>       Override LLM model
+      --vendor <VENDOR>     Override LLM vendor
+      --api-key <KEY>       API key
+      --token-budget <N>    Token budget override
+      --timeout <SECS>      Timeout override
+      --max-iterations <N>  Max agent loop iterations
+      --workspace <PATH>    Workspace root            [default: cwd]
+      --baseline <PATH>     Filter out legacy findings matching a saved baseline JSON
+      --output <PATH>       Optional SARIF output path (omitted by default to keep worktree clean)
+      --format <FMT>        Output format: text (default), markdown, json
+  -v, --verbose             Show live agent loop progress logs
+```
+
+Standalone PR/MR inline review publisher (GitHub Pull Request Reviews with ```` ```suggestion ```` blocks & GitLab MR Discussions with ```` ```suggestion:-N+0 ```` blocks, cross-push fingerprint deduplication, and stale-thread auto-resolution):
+
+```
+clausura publish [OPTIONS]
+
+      --sarif <PATH>              SARIF v2.1.0 report path (at least one of --sarif or --summary required)
+      --summary <PATH>            Run summary JSON path
+      --platform <PLATFORM>       Target platform: auto (default), github, gitlab
+      --repo <REPO>               owner/repo (GitHub) or project ID / namespace/project (GitLab)
+      --pr <NUMBER>               Pull request number or merge request IID
+      --token <TOKEN>             Auth token (defaults to GITHUB_TOKEN / GH_TOKEN or GITLAB_TOKEN / GL_TOKEN)
+      --api-url <URL>             Custom API base URL (GitHub Enterprise / self-hosted GitLab)
+      --commit <SHA>              Head commit SHA override
+      --base <REF>                Base ref/SHA for local git diff fallback
+      --workspace <PATH>          Workspace root [default: cwd]
+      --task-name <NAME>          Display name in the overview comment header
+      --review-event <POLICY>     GitHub review event: comment (default), auto, request-changes, approve
+      --max-inline-comments <N>   Cap on new inline diff threads per run [default: 30]
+      --dry-run                   Preview classification and render overview Markdown without HTTP calls
 ```
 
 Checkpoint management:
@@ -528,7 +585,8 @@ pass/fail result. Missing history fails before model calls. Install MCP and
 language servers **before** invoking the Action. Fork/Dependabot PRs are skipped
 in this secret-backed example; arrange separate trusted review for them.
 
-See the [complete workflow](examples/github-actions-review.yml) and
+See the [minimal workflow](examples/github-actions-review.yml),
+[inline PR review workflow](examples/github-actions-inline-review.yml) (`post_pr_comment: 'true'` + `pull-requests: write` for line-level review threads and one-click ```` ```suggestion ```` fixes), and
 [CI guide](docs/guide/ci-integration.md) for optional code-scanning upload, matrix
 artifact names, permissions, direct binary and Docker usage.
 
@@ -542,7 +600,9 @@ clausura run --base origin/main --summary clausura-summary.json
 ```
 
 On GitLab MR pipelines use `--base "$CI_MERGE_REQUEST_DIFF_BASE_SHA"` with
-`GIT_DEPTH: "0"`; on Jenkins fetch the target branch before passing its ref.
+`GIT_DEPTH: "0"` (add `--publish-review` with `GITLAB_TOKEN` to post inline MR
+Discussions and ```` ```suggestion:-N+0 ```` fixes; see
+[`examples/gitlab-ci-inline-review.yml`](examples/gitlab-ci-inline-review.yml)); on Jenkins fetch the target branch before passing its ref.
 Upload existing SARIF/summary files even on failure. The
 [CI integration guide](docs/guide/ci-integration.md) contains platform examples.
 
@@ -781,9 +841,15 @@ On every run, the agent's message history is serialized (MessagePack) and saved 
 
 Use `clausura snapshot list` and `clausura snapshot show` to inspect saved state (SQLite store only). Legacy unscoped checkpoints are not restored into a different workspace.
 
-### SARIF output
+### SARIF output, validated suggestions, and inline PR/MR reviews
 
-Findings are written to `clausura-output.sarif` (or the path from `--output`) in SARIF v2.1.0 format. This integrates with GitHub Advanced Security, CodeQL, and other SARIF-compatible tools.
+Findings are written to `clausura-output.sarif` (or the path from `--output`) in SARIF v2.1.0 format, integrating with GitHub Advanced Security, CodeQL, and other SARIF-compatible tools.
+
+When the agent provides an optional `suggestion` (exact replacement code for `location.line_start..=line_end`), Clausura validates it deterministically against the workspace file before output:
+- Outer Markdown fences are stripped and empty/whitespace-only placeholders are dropped (so a placeholder `""` can never become a line-deletion edit).
+- Workspace-escaping paths, out-of-bounds line numbers, spans over 200 lines, and no-op replacements identical to existing source lines are cleared while preserving the finding itself for gating.
+- Validated suggestions are emitted as SARIF v2.1.0 `fixes`, rendered with breakout-proof dynamic backtick fences in Markdown reports, previewed as `- / +` diffs in `clausura check`, and posted as one-click ```` ```suggestion ```` (GitHub) or ```` ```suggestion:-N+0 ```` (GitLab) blocks by `clausura publish` / `clausura run --publish-review`.
+- Inline comments are anchored only when target lines fall within a single new-side diff hunk; findings outside diff hunks (e.g. 1-hop unchanged callers) automatically surface in the idempotent `<!-- clausura-review -->` overview comment. Re-runs across pushes deduplicate active threads by fingerprint (`<!-- clausura-finding:<fp> -->`) and mark fixed threads resolved only after a `complete` run.
 
 ## Development
 
@@ -823,11 +889,14 @@ clausura/
       src/
         lib.rs                  # Crate root (module re-exports)
         agent.rs                # Agent loop (reason -> act -> observe)
+        blast_radius.rs         # Deterministic 1-hop unchanged caller discovery
         build_info.rs           # Version and commit metadata
         checkpoint.rs           # SQLite checkpoint store
-        ci.rs                   # CI environment detection
+        ci.rs                   # CI environment & PR/MR metadata detection
         config.rs               # Layered config loader (YAML + CLI + env)
         context.rs              # Token budget tracking, context truncation, and archiving
+        contract_delta.rs       # Cross-shard objective contract delta extraction
+        cost.rs                 # Shared USD budget reservation and accounting
         eval.rs                 # Effect-oriented scenario & multi-model matrix harness
         eventlog.rs             # Append-only run event log (JSONL)
         executor.rs             # Task lifecycle orchestrator
@@ -835,14 +904,16 @@ clausura/
         logging.rs              # Structured logging (JSON or pretty)
         markdown.rs             # Developer-friendly Markdown CI / PR report formatter
         mcp.rs                  # Persistent stdio & Streamable HTTP/SSE MCP client
+        pricing.rs              # Bundled offline Models.dev price lookup
         provider.rs             # LLM provider (OpenAI/Anthropic/Custom + factory)
+        publish.rs              # Native GitHub PR Review & GitLab MR Discussions publisher
         risk.rs                 # Deterministic risk pre-scan for sharded audits
         rules.rs                # Deterministic rule engine (wildcards + path globs)
-        sarif.rs                # SARIF v2.1.0 output formatter
+        sarif.rs                # SARIF v2.1.0 output formatter & parser (with fixes)
         shard.rs                # Shard planning, bisection, and manifests
         skills.rs               # Progressive-disclosure review skill loader
         snapshot.rs             # Snapshot manager (save/restore)
-        suppression.rs          # Inline `clausura-ignore:` & `.clausura-baseline.json`
+        suppression.rs          # Suggestion sanitizer, inline `clausura-ignore:`, and baselines
         tools.rs                # Built-in tool registry and sandbox
         tools/search.rs         # Workspace-scoped rg and fd tools
         types.rs                # Core type definitions
@@ -851,8 +922,10 @@ clausura/
         main.rs                 # CLI entry point (clap)
         commands/
           mod.rs                # Commands module
+          check.rs              # clausura check interactive local review command
           eval.rs               # clausura eval command
           init.rs               # clausura init project scaffolding
+          publish.rs            # clausura publish PR/MR inline review publisher
           run.rs                # clausura run command
           snapshot.rs           # clausura snapshot command
   action.yml                    # GitHub Action definition

@@ -1,0 +1,2292 @@
+//! Native Pull Request / Merge Request inline review publisher.
+//!
+//! Publishes Clausura review results to **GitHub Pull Requests** (inline Pull
+//! Request Review threads with one-click ```` ```suggestion ```` blocks +
+//! idempotent top-level overview comment) and **GitLab Merge Requests**
+//! (inline Merge Request Discussions with ```` ```suggestion:-N+0 ```` blocks +
+//! idempotent overview note).
+//!
+//! Key guarantees:
+//! - **Diff-hunk safety**: inline comments and multi-line suggestions are
+//!   anchored strictly when target lines lie inside a single unified diff hunk
+//!   on the new (`RIGHT`) side. Findings outside diff hunks (e.g. file-level
+//!   issues or 1-hop unchanged callers) are automatically surfaced in the
+//!   top-level overview comment so nothing is dropped or triggers HTTP 422.
+//! - **Cross-push idempotency**: inline comments carry a hidden fingerprint
+//!   marker (`<!-- clausura-finding:<fp> -->`). Re-runs skip already-active
+//!   fingerprints instead of spamming duplicate threads, and mark disappeared
+//!   fingerprints resolved *only* when the run completed cleanly
+//!   (`RunStatus::Complete`).
+//! - **Deterministic gate separation**: defaults to `COMMENT` review events so
+//!   CI status checks remain the sole merge gate and `GITHUB_TOKEN` self-review
+//!   restrictions never block report delivery.
+
+use crate::ci::{self, CiProvider};
+use crate::markdown::{fenced_code_block, PR_COMMENT_MARKER};
+use crate::sarif::SarifFormatter;
+use crate::suppression::{finding_fingerprint, sanitize_finding_suggestions};
+use crate::types::{
+    ExecutionReport, Finding, GateAction, IncompleteReason, RuleViolation, RunStatus, Severity,
+    Usage, VerificationSummary,
+};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+/// Marker prefix embedded in inline review comments for cross-push deduplication.
+pub const INLINE_FINDING_MARKER_PREFIX: &str = "<!-- clausura-finding:";
+/// Marker embedded when Clausura marks a previously reported inline comment resolved.
+pub const INLINE_RESOLVED_MARKER: &str = "<!-- clausura-resolved -->";
+
+/// Target code-hosting platform for review publishing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewPlatform {
+    #[default]
+    Auto,
+    GitHub,
+    GitLab,
+}
+
+impl ReviewPlatform {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "github" | "gh" => Ok(Self::GitHub),
+            "gitlab" | "gl" => Ok(Self::GitLab),
+            other => Err(format!(
+                "Unsupported review platform '{other}' (expected: auto, github, gitlab)"
+            )),
+        }
+    }
+
+    pub fn resolve(self) -> Result<ResolvedPlatform, String> {
+        match self {
+            Self::GitHub => Ok(ResolvedPlatform::GitHub),
+            Self::GitLab => Ok(ResolvedPlatform::GitLab),
+            Self::Auto => match ci::detect() {
+                CiProvider::GitHubActions => Ok(ResolvedPlatform::GitHub),
+                CiProvider::GitLabCi => Ok(ResolvedPlatform::GitLab),
+                _ => {
+                    if std::env::var("GITHUB_REPOSITORY").is_ok()
+                        || std::env::var("GITHUB_EVENT_PATH").is_ok()
+                    {
+                        Ok(ResolvedPlatform::GitHub)
+                    } else if std::env::var("CI_MERGE_REQUEST_IID").is_ok()
+                        || std::env::var("CI_PROJECT_ID").is_ok()
+                    {
+                        Ok(ResolvedPlatform::GitLab)
+                    } else {
+                        Err("Could not auto-detect GitHub or GitLab environment; pass --platform github|gitlab".into())
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Concrete resolved platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedPlatform {
+    GitHub,
+    GitLab,
+}
+
+/// Policy controlling the GitHub Pull Request Review `event` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewEventPolicy {
+    /// Always submit `COMMENT` reviews; let the CI status check gate merging.
+    #[default]
+    Comment,
+    /// `REQUEST_CHANGES` on gate failure (exit 1), `APPROVE` on clean pass (exit 0),
+    /// `COMMENT` on incomplete/error (exit >= 2), with automatic fallback to `COMMENT`
+    /// if the platform rejects self-approval / self-request-changes.
+    Auto,
+    /// Explicitly submit `REQUEST_CHANGES` when findings/violations exist, else `COMMENT`.
+    RequestChanges,
+    /// Explicitly submit `APPROVE`.
+    Approve,
+}
+
+impl ReviewEventPolicy {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "comment" => Ok(Self::Comment),
+            "auto" => Ok(Self::Auto),
+            "request_changes" | "request-changes" => Ok(Self::RequestChanges),
+            "approve" => Ok(Self::Approve),
+            other => Err(format!(
+                "Invalid review event policy '{other}' (expected: comment, auto, request-changes, approve)"
+            )),
+        }
+    }
+
+    pub fn github_event(self, report: &ExecutionReport) -> &'static str {
+        match self {
+            Self::Comment => "COMMENT",
+            Self::Auto => {
+                if report.exit_code == 1 {
+                    "REQUEST_CHANGES"
+                } else if report.exit_code == 0 && report.status == RunStatus::Complete {
+                    "APPROVE"
+                } else {
+                    "COMMENT"
+                }
+            }
+            Self::RequestChanges => {
+                if report.exit_code == 1 || !report.findings.is_empty() {
+                    "REQUEST_CHANGES"
+                } else {
+                    "COMMENT"
+                }
+            }
+            Self::Approve => "APPROVE",
+        }
+    }
+}
+
+/// Configuration for publishing a review to GitHub or GitLab.
+#[derive(Debug, Clone)]
+pub struct PublishOptions {
+    pub platform: ReviewPlatform,
+    /// `owner/repo` on GitHub; project ID or `namespace/project` path on GitLab.
+    pub repo: Option<String>,
+    /// Pull request number (GitHub) or merge request IID (GitLab).
+    pub pr_number: Option<u64>,
+    /// Auth token (defaults to `GITHUB_TOKEN`/`GH_TOKEN` or `GITLAB_TOKEN`/`GL_TOKEN`).
+    pub token: Option<String>,
+    /// Base API URL override (defaults to `GITHUB_API_URL` or `CI_API_V4_URL`).
+    pub api_url: Option<String>,
+    /// Head commit SHA being reviewed.
+    pub commit_sha: Option<String>,
+    /// Base commit/ref for local git diff fallback.
+    pub base_ref: Option<String>,
+    /// Local workspace path (used for local `git diff` fallback and suggestion validation).
+    pub workspace: PathBuf,
+    /// Task display name for the overview header.
+    pub task_name: String,
+    /// GitHub review event policy.
+    pub event_policy: ReviewEventPolicy,
+    /// Cap on inline comments posted in a single run (excess findings stay in overview).
+    pub max_inline_comments: usize,
+    /// Prepare and classify all comments locally without making HTTP calls.
+    pub dry_run: bool,
+}
+
+impl Default for PublishOptions {
+    fn default() -> Self {
+        Self {
+            platform: ReviewPlatform::Auto,
+            repo: None,
+            pr_number: None,
+            token: None,
+            api_url: None,
+            commit_sha: None,
+            base_ref: None,
+            workspace: PathBuf::from("."),
+            task_name: "code-review".into(),
+            event_policy: ReviewEventPolicy::Comment,
+            max_inline_comments: 30,
+            dry_run: false,
+        }
+    }
+}
+
+/// Result metrics returned after publishing (or dry-running) a review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishOutcome {
+    pub platform: Option<ResolvedPlatform>,
+    pub posted_inline: usize,
+    pub skipped_existing: usize,
+    pub resolved_stale: usize,
+    pub fallback_in_overview: usize,
+    pub updated_overview: bool,
+    pub created_overview: bool,
+    pub overview_markdown: String,
+}
+
+// ---------------------------------------------------------------------------
+// Unified diff hunk line mapping
+// ---------------------------------------------------------------------------
+
+/// Inclusive 1-indexed line range on the new (`RIGHT`) side of a single diff hunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HunkRange {
+    pub new_start: u32,
+    pub new_end: u32,
+}
+
+/// Maps normalized workspace-relative file paths to commentable new-file hunk ranges.
+#[derive(Debug, Clone, Default)]
+pub struct DiffLineMap {
+    files: HashMap<String, Vec<HunkRange>>,
+}
+
+/// How an inline finding maps onto the PR/MR diff hunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineAnchor {
+    /// Both `start_line` and `end_line` lie inside the same diff hunk.
+    /// Full multi-line thread + 1-click `suggestion` block is safe.
+    FullSpan { start_line: u32, end_line: u32 },
+    /// Only `end_line` lies inside a diff hunk (`start_line` began above the hunk).
+    /// Anchor a single-line comment at `end_line`; do NOT emit a 1-click `suggestion`
+    /// block because applying it would only replace `end_line` instead of the full span.
+    EndLineOnly {
+        end_line: u32,
+        orig_start: u32,
+        orig_end: u32,
+    },
+}
+
+impl DiffLineMap {
+    /// Parse a unified diff (`git diff`) into per-file new-side hunk line ranges.
+    pub fn from_unified_diff(diff: &str) -> Self {
+        let mut files: HashMap<String, Vec<HunkRange>> = HashMap::new();
+        let mut current_file: Option<String> = None;
+
+        for line in diff.lines() {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
+                current_file = parse_diff_git_new_path(rest);
+                continue;
+            }
+            if let Some(plus_path) = line.strip_prefix("+++ ") {
+                let trimmed = plus_path.trim();
+                if trimmed == "/dev/null" {
+                    // Deleted file has no RIGHT-side lines.
+                    current_file = None;
+                } else {
+                    let clean = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+                    current_file = Some(normalize_repo_path(clean));
+                }
+                continue;
+            }
+            if line.starts_with("@@ ") {
+                if let (Some(ref file), Some(range)) = (&current_file, parse_hunk_new_range(line)) {
+                    files.entry(file.clone()).or_default().push(range);
+                }
+            }
+        }
+
+        Self { files }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Determine whether and how `[line_start..=line_end]` in `file` can be
+    /// anchored as an inline diff review comment on the `RIGHT` side.
+    pub fn classify(&self, file: &str, line_start: u32, line_end: u32) -> Option<InlineAnchor> {
+        if line_start == 0 {
+            return None;
+        }
+        let end = line_end.max(line_start);
+        let norm = normalize_repo_path(file);
+        let hunks = self.files.get(&norm)?;
+
+        // Prefer a hunk containing the full [line_start..=end] span.
+        if hunks
+            .iter()
+            .any(|h| line_start >= h.new_start && end <= h.new_end)
+        {
+            return Some(InlineAnchor::FullSpan {
+                start_line: line_start,
+                end_line: end,
+            });
+        }
+
+        // Fallback: `end` is inside a hunk, though `line_start` started earlier.
+        if hunks.iter().any(|h| end >= h.new_start && end <= h.new_end) {
+            return Some(InlineAnchor::EndLineOnly {
+                end_line: end,
+                orig_start: line_start,
+                orig_end: end,
+            });
+        }
+
+        None
+    }
+}
+
+fn normalize_repo_path(path: &str) -> String {
+    path.trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .replace('\\', "/")
+}
+
+fn parse_diff_git_new_path(rest: &str) -> Option<String> {
+    // Format: `a/foo/bar.rs b/foo/bar.rs`
+    let (_, b_part) = rest.rsplit_once(" b/")?;
+    Some(normalize_repo_path(b_part.trim_matches('"')))
+}
+
+fn parse_hunk_new_range(header: &str) -> Option<HunkRange> {
+    // Format: `@@ -old_start[,old_count] +new_start[,new_count] @@ ...`
+    let after_at = header.strip_prefix("@@ ")?;
+    let (coords, _) = after_at.split_once(" @@")?;
+    let plus_part = coords.split_whitespace().find(|t| t.starts_with('+'))?;
+    let nums = &plus_part[1..];
+    let (start_s, count_s) = match nums.split_once(',') {
+        Some((s, c)) => (s, c),
+        None => (nums, "1"),
+    };
+    let start: u32 = start_s.parse().ok()?;
+    let count: u32 = count_s.parse().ok()?;
+    if count == 0 || start == 0 {
+        return None;
+    }
+    Some(HunkRange {
+        new_start: start,
+        new_end: start.saturating_add(count - 1),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Artifact reconstruction (`summary.json` + `output.sarif`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct SavedSummaryJson {
+    #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    status: Option<RunStatus>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    exit_code: Option<u32>,
+    #[serde(default)]
+    findings: Option<Vec<Finding>>,
+    #[serde(default)]
+    violations: Vec<RuleViolation>,
+    #[serde(default)]
+    token_usage: Usage,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default)]
+    verification: Option<VerificationSummary>,
+}
+
+/// Reconstruct an [`ExecutionReport`] from `--summary` JSON and/or `--sarif`
+/// output files on disk so `clausura publish` can run as a decoupled step.
+pub fn load_report_from_artifacts(
+    sarif_path: Option<&Path>,
+    summary_path: Option<&Path>,
+    workspace: Option<&Path>,
+) -> Result<ExecutionReport, String> {
+    if sarif_path.is_none() && summary_path.is_none() {
+        return Err("At least one of --sarif or --summary must be provided".into());
+    }
+
+    let saved_summary: Option<SavedSummaryJson> = match summary_path {
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)
+                .map_err(|e| format!("Failed to read summary JSON {}: {e}", p.display()))?;
+            Some(
+                serde_json::from_str(&raw)
+                    .map_err(|e| format!("Failed to parse summary JSON {}: {e}", p.display()))?,
+            )
+        }
+        None => None,
+    };
+
+    let sarif_parsed = match sarif_path {
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)
+                .map_err(|e| format!("Failed to read SARIF file {}: {e}", p.display()))?;
+            Some(SarifFormatter::parse_report(&raw)?)
+        }
+        None => None,
+    };
+
+    let mut findings = match (&saved_summary, &sarif_parsed) {
+        (Some(s), _) if s.findings.is_some() => s.findings.clone().unwrap_or_default(),
+        (_, Some((f, _, _))) => f.clone(),
+        _ => Vec::new(),
+    };
+
+    if let Some(ws) = workspace {
+        sanitize_finding_suggestions(ws, &mut findings);
+    }
+
+    let status = saved_summary
+        .as_ref()
+        .and_then(|s| s.status)
+        .unwrap_or_else(|| {
+            if sarif_parsed.as_ref().is_some_and(|(_, inc, _)| *inc) {
+                RunStatus::Incomplete
+            } else {
+                RunStatus::Complete
+            }
+        });
+
+    let reason_str = saved_summary
+        .as_ref()
+        .and_then(|s| s.reason.clone())
+        .or_else(|| sarif_parsed.and_then(|(_, _, r)| r));
+    let incomplete_reason = reason_str.as_deref().and_then(parse_incomplete_reason);
+
+    let exit_code = saved_summary
+        .as_ref()
+        .and_then(|s| s.exit_code)
+        .unwrap_or_else(|| match status {
+            RunStatus::Incomplete | RunStatus::Error => 2,
+            RunStatus::Complete if findings.iter().any(|f| f.severity >= Severity::Error) => 1,
+            RunStatus::Complete => 0,
+        });
+
+    Ok(ExecutionReport {
+        task_id: saved_summary
+            .as_ref()
+            .filter(|s| !s.task_id.is_empty())
+            .map(|s| s.task_id.clone())
+            .unwrap_or_else(|| "clausura-review".into()),
+        exit_code,
+        findings,
+        cost_usd: saved_summary.as_ref().and_then(|s| s.cost_usd),
+        token_usage: saved_summary
+            .as_ref()
+            .map(|s| s.token_usage.clone())
+            .unwrap_or_default(),
+        duration_ms: saved_summary.as_ref().map(|s| s.duration_ms).unwrap_or(0),
+        snapshot_id: None,
+        errors: Vec::new(),
+        violations: saved_summary.map(|s| s.violations).unwrap_or_default(),
+        status,
+        incomplete_reason,
+        verification: None,
+    }
+    .with_verification(summary_path.and_then(|p| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SavedSummaryJson>(&raw).ok())
+            .and_then(|s| s.verification)
+    })))
+}
+
+trait WithVerification {
+    fn with_verification(self, v: Option<VerificationSummary>) -> Self;
+}
+
+impl WithVerification for ExecutionReport {
+    fn with_verification(mut self, v: Option<VerificationSummary>) -> Self {
+        self.verification = v;
+        self
+    }
+}
+
+fn parse_incomplete_reason(code: &str) -> Option<IncompleteReason> {
+    serde_json::from_value(serde_json::Value::String(code.to_string())).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Comment formatting & fingerprint extraction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct PreparedInlineComment {
+    fingerprint: String,
+    path: String,
+    anchor: InlineAnchor,
+    body: String,
+}
+
+/// Extract `0123456789abcdef` from `<!-- clausura-finding:0123456789abcdef -->`.
+pub fn extract_finding_fingerprint(comment_body: &str) -> Option<String> {
+    let start = comment_body.find(INLINE_FINDING_MARKER_PREFIX)?;
+    let after = &comment_body[start + INLINE_FINDING_MARKER_PREFIX.len()..];
+    let end = after.find("-->")?;
+    let fp = after[..end].trim();
+    if fp.is_empty() {
+        None
+    } else {
+        Some(fp.to_string())
+    }
+}
+
+/// Format an inline PR/MR review comment body for `finding`.
+pub fn format_inline_comment(
+    finding: &Finding,
+    fingerprint: &str,
+    anchor: InlineAnchor,
+    platform: ResolvedPlatform,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{INLINE_FINDING_MARKER_PREFIX}{fingerprint} -->");
+
+    let sev_label = match finding.severity {
+        Severity::Error => "Error",
+        Severity::Warning => "Warning",
+        Severity::Info => "Info",
+        Severity::Hint => "Hint",
+    };
+    let _ = writeln!(out, "**{sev_label} · `{}`**\n", finding.rule_id);
+    if let InlineAnchor::EndLineOnly {
+        orig_start,
+        orig_end,
+        ..
+    } = anchor
+    {
+        if orig_start < orig_end {
+            let _ = writeln!(out, "_Applies to lines {orig_start}–{orig_end}:_\n");
+        }
+    }
+    let _ = writeln!(out, "{}", finding.message.trim());
+
+    let ev = finding.evidence.trim();
+    if !ev.is_empty() {
+        let snippet: String = ev.chars().take(280).collect();
+        let _ = writeln!(out, "\n> `{}`", snippet.replace('\n', " "));
+    }
+
+    if let Some(ref suggestion) = finding.suggestion {
+        if !suggestion.trim().is_empty() {
+            out.push('\n');
+            match anchor {
+                InlineAnchor::FullSpan {
+                    start_line,
+                    end_line,
+                } => {
+                    let info = match platform {
+                        ResolvedPlatform::GitHub => "suggestion".to_string(),
+                        ResolvedPlatform::GitLab => {
+                            let above = end_line.saturating_sub(start_line);
+                            format!("suggestion:-{above}+0")
+                        }
+                    };
+                    out.push_str(&fenced_code_block(&info, suggestion));
+                    out.push('\n');
+                }
+                InlineAnchor::EndLineOnly {
+                    orig_start,
+                    orig_end,
+                    ..
+                } => {
+                    // Never emit a 1-click suggestion block when `orig_start` lies
+                    // outside the diff hunk — applying it would replace only `end_line`!
+                    let _ = writeln!(
+                        out,
+                        "_Suggested replacement for lines {orig_start}–{orig_end}:_"
+                    );
+                    out.push_str(&fenced_code_block("", suggestion));
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Partition findings into inline-anchorable comments (prioritized by severity
+/// and capped at `max_inline`) and fallback findings that must appear directly
+/// in the top-level overview comment.
+fn partition_findings<'a>(
+    findings: &'a [Finding],
+    diff_map: &DiffLineMap,
+    platform: ResolvedPlatform,
+    existing_active_fps: &HashSet<String>,
+    max_inline: usize,
+) -> (Vec<PreparedInlineComment>, usize, Vec<&'a Finding>) {
+    // Sort indices by severity descending (Error -> Warning -> Info -> Hint) so
+    // critical findings always claim the inline comment budget first.
+    let mut indices: Vec<usize> = (0..findings.len()).collect();
+    indices.sort_by(|&a, &b| findings[b].severity.cmp_severity(&findings[a].severity));
+
+    let mut to_post = Vec::new();
+    let mut skipped_existing = 0usize;
+    let mut fallback = Vec::new();
+
+    for idx in indices {
+        let f = &findings[idx];
+        let fp = finding_fingerprint(f);
+        let anchor_opt = f.location.as_ref().and_then(|loc| {
+            diff_map
+                .classify(&loc.file, loc.line_start, loc.line_end)
+                .map(|a| (normalize_repo_path(&loc.file), a))
+        });
+
+        match anchor_opt {
+            Some((path, anchor)) => {
+                if existing_active_fps.contains(&fp) {
+                    skipped_existing += 1;
+                } else if to_post.len() < max_inline {
+                    let body = format_inline_comment(f, &fp, anchor, platform);
+                    to_post.push(PreparedInlineComment {
+                        fingerprint: fp,
+                        path,
+                        anchor,
+                        body,
+                    });
+                } else {
+                    fallback.push(f);
+                }
+            }
+            None => {
+                fallback.push(f);
+            }
+        }
+    }
+
+    (to_post, skipped_existing, fallback)
+}
+
+trait SeverityCmp {
+    fn cmp_severity(&self, other: &Self) -> std::cmp::Ordering;
+}
+
+impl SeverityCmp for Severity {
+    fn cmp_severity(&self, other: &Self) -> std::cmp::Ordering {
+        fn rank(s: &Severity) -> u8 {
+            match s {
+                Severity::Hint => 0,
+                Severity::Info => 1,
+                Severity::Warning => 2,
+                Severity::Error => 3,
+            }
+        }
+        rank(self).cmp(&rank(other))
+    }
+}
+
+/// Render the idempotent top-level PR/MR overview comment (`<!-- clausura-review -->`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_overview_comment(
+    report: &ExecutionReport,
+    task_name: &str,
+    posted_inline: usize,
+    skipped_existing: usize,
+    resolved_stale: usize,
+    fallback_findings: &[&Finding],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{PR_COMMENT_MARKER}");
+
+    let (verdict_label, status_text) = match report.status {
+        RunStatus::Incomplete => {
+            let gate_failed = report.exit_code == 1
+                || report
+                    .violations
+                    .iter()
+                    .any(|v| v.action == GateAction::Fail);
+            if gate_failed {
+                ("Review incomplete · Gate violated", "incomplete")
+            } else {
+                ("Review incomplete", "incomplete")
+            }
+        }
+        RunStatus::Complete if report.exit_code == 1 => ("Gate violated", "complete"),
+        RunStatus::Complete => ("Passed", "complete"),
+        RunStatus::Error if report.exit_code == 3 => ("Invalid configuration", "error"),
+        RunStatus::Error => ("Runtime error", "error"),
+    };
+
+    let _ = writeln!(out, "### Clausura Review — {task_name}\n");
+    let _ = writeln!(
+        out,
+        "**{verdict_label}** (exit code {}, status: `{status_text}`{}).\n",
+        report.exit_code,
+        report
+            .incomplete_reason
+            .map(|r| format!(", reason: `{}`", r.as_str()))
+            .unwrap_or_default()
+    );
+
+    let errors_n = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .count();
+    let warnings_n = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Warning)
+        .count();
+    let infos_n = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Info)
+        .count();
+    let hints_n = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Hint)
+        .count();
+
+    let inline_summary = format!(
+        "{} new, {} existing, {} resolved",
+        posted_inline, skipped_existing, resolved_stale
+    );
+
+    let _ = writeln!(
+        out,
+        "| Findings | Violations | Inline Threads | Tokens | Duration |"
+    );
+    let _ = writeln!(out, "|---:|---:|---|---:|---:|");
+    let _ = writeln!(
+        out,
+        "| {} ({} error, {} warn, {} info, {} hint) | {} | {} | {} | {:.1}s |\n",
+        report.findings.len(),
+        errors_n,
+        warnings_n,
+        infos_n,
+        hints_n,
+        report.violations.len(),
+        inline_summary,
+        report.token_usage.total_tokens,
+        report.duration_ms as f64 / 1000.0,
+    );
+
+    if let Some(cost) = report.cost_usd {
+        let _ = writeln!(out, "Estimated cost for reported usage is USD {cost:.8}.\n");
+    }
+    if let Some(ref v) = report.verification {
+        let _ = writeln!(
+            out,
+            "**Verification** (`{}` @ threshold {:.2}): {} verified, {} filtered, {} failed, {} skipped.\n",
+            v.model, v.threshold, v.verified, v.filtered, v.failed, v.skipped
+        );
+    }
+
+    if !report.violations.is_empty() {
+        let _ = writeln!(out, "#### Gating Rule Violations\n");
+        let _ = writeln!(out, "| Rule | Action | Found | Max Allowed | Description |");
+        let _ = writeln!(out, "|---|---|---:|---:|---|");
+        for v in &report.violations {
+            let action = match v.action {
+                GateAction::Fail => "fail",
+                GateAction::Warn => "warn",
+                GateAction::Ignore => "ignore",
+            };
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}` | {} | {} | {} |",
+                v.rule_id.replace('|', "\\|").replace('\n', " "),
+                action,
+                v.actual_count,
+                v.max_allowed,
+                v.description.replace('|', "\\|").replace('\n', " "),
+            );
+        }
+        out.push('\n');
+    }
+
+    if !fallback_findings.is_empty() {
+        let heading = if posted_inline + skipped_existing > 0 {
+            "#### Findings Outside Diff Hunks"
+        } else {
+            "#### Findings"
+        };
+        let _ = writeln!(out, "{heading}\n");
+        render_finding_list(&mut out, fallback_findings);
+    }
+
+    let inline_total = posted_inline + skipped_existing;
+    if inline_total > 0 && !report.findings.is_empty() {
+        let all_refs: Vec<&Finding> = report.findings.iter().collect();
+        let _ = writeln!(
+            out,
+            "<details>\n<summary>All Findings ({})</summary>\n",
+            report.findings.len()
+        );
+        render_finding_list(&mut out, &all_refs);
+        let _ = writeln!(out, "</details>\n");
+    }
+
+    if !report.errors.is_empty() {
+        let _ = writeln!(out, "#### Execution Errors\n");
+        for err in &report.errors {
+            let _ = writeln!(out, "- {err}");
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+fn render_finding_list(out: &mut String, findings: &[&Finding]) {
+    for f in findings {
+        let loc = f
+            .location
+            .as_ref()
+            .map(|l| {
+                if l.line_start > 0 && l.line_end > l.line_start {
+                    format!(" (`{}:{}-{}`)", l.file, l.line_start, l.line_end)
+                } else if l.line_start > 0 {
+                    format!(" (`{}:{}`)", l.file, l.line_start)
+                } else {
+                    format!(" (`{}`)", l.file)
+                }
+            })
+            .unwrap_or_default();
+        let _ = writeln!(out, "- **`{}`**{}: {}", f.rule_id, loc, f.message.trim());
+        let ev = f.evidence.trim();
+        if !ev.is_empty() {
+            let snippet: String = ev.chars().take(240).collect();
+            let _ = writeln!(out, "  > `{}`", snippet.replace('\n', " "));
+        }
+        if let Some(ref suggestion) = f.suggestion {
+            if !suggestion.trim().is_empty() {
+                for line in fenced_code_block("suggestion", suggestion).lines() {
+                    let _ = writeln!(out, "  {line}");
+                }
+            }
+        }
+    }
+    out.push('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Local Git helpers
+// ---------------------------------------------------------------------------
+
+fn local_git_diff(workspace: &Path, base: Option<&str>, head: Option<&str>) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(workspace)
+        .args(["diff", "--no-ext-diff", "--unified=3"]);
+    match (base, head) {
+        (Some(b), Some(h)) => {
+            // Compute merge-base first when possible so range matches PR semantics.
+            let mb = Command::new("git")
+                .current_dir(workspace)
+                .args(["merge-base", b, h])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| b.to_string());
+            cmd.arg(mb).arg(h);
+        }
+        (Some(b), None) => {
+            cmd.arg(b);
+        }
+        _ => {}
+    }
+    let out = cmd.output().ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+fn local_git_head_sha(workspace: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(workspace)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level entry point
+// ---------------------------------------------------------------------------
+
+/// Publish `report` as inline PR/MR review threads plus an idempotent overview
+/// comment on GitHub or GitLab.
+pub async fn publish_review(
+    report: &ExecutionReport,
+    opts: &PublishOptions,
+) -> Result<PublishOutcome, String> {
+    let platform = if opts.dry_run && opts.platform == ReviewPlatform::Auto {
+        opts.platform.resolve().unwrap_or(ResolvedPlatform::GitHub)
+    } else {
+        opts.platform.resolve()?
+    };
+
+    if opts.dry_run {
+        let diff_text = local_git_diff(
+            &opts.workspace,
+            opts.base_ref.as_deref(),
+            opts.commit_sha.as_deref(),
+        )
+        .unwrap_or_default();
+        let diff_map = DiffLineMap::from_unified_diff(&diff_text);
+        let empty = HashSet::new();
+        let (to_post, skipped_existing, fallback) = partition_findings(
+            &report.findings,
+            &diff_map,
+            platform,
+            &empty,
+            opts.max_inline_comments,
+        );
+        let overview = render_overview_comment(
+            report,
+            &opts.task_name,
+            to_post.len(),
+            skipped_existing,
+            0,
+            &fallback,
+        );
+        return Ok(PublishOutcome {
+            platform: Some(platform),
+            posted_inline: to_post.len(),
+            skipped_existing,
+            resolved_stale: 0,
+            fallback_in_overview: fallback.len(),
+            updated_overview: false,
+            created_overview: false,
+            overview_markdown: overview,
+        });
+    }
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(format!("clausura/{}", crate::build_info::VERSION))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    match platform {
+        ResolvedPlatform::GitHub => publish_github(&client, report, opts).await,
+        ResolvedPlatform::GitLab => publish_gitlab(&client, report, opts).await,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Pull Request Review publisher
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct GitHubEnv {
+    api_url: String,
+    repo: String,
+    pr_number: u64,
+    token: String,
+    head_sha: Option<String>,
+    base_sha: Option<String>,
+}
+
+fn resolve_github_env(opts: &PublishOptions) -> Result<GitHubEnv, String> {
+    let mut event_pr: Option<u64> = None;
+    let mut event_head: Option<String> = None;
+    let mut event_base: Option<String> = None;
+
+    if let Ok(path) = std::env::var("GITHUB_EVENT_PATH") {
+        if let Ok(raw) = std::fs::read_to_string(path.trim()) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(pr) = v.get("pull_request") {
+                    event_pr = pr.get("number").and_then(|n| n.as_u64());
+                    event_head = pr
+                        .get("head")
+                        .and_then(|h| h.get("sha"))
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string);
+                    event_base = pr
+                        .get("base")
+                        .and_then(|b| b.get("sha"))
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string);
+                }
+            }
+        }
+    }
+
+    let ctx = ci::context();
+    let repo = opts
+        .repo
+        .clone()
+        .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
+        .or(ctx.repo)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "Missing GitHub repository (pass --repo owner/name or set GITHUB_REPOSITORY)"
+                .to_string()
+        })?;
+
+    let pr_number = opts
+        .pr_number
+        .or(event_pr)
+        .or_else(|| ctx.pr_number.and_then(|p| p.parse::<u64>().ok()))
+        .ok_or_else(|| {
+            "Missing GitHub pull request number (pass --pr <NUMBER> or run in a pull_request workflow)".to_string()
+        })?;
+
+    let token = opts
+        .token
+        .clone()
+        .or_else(|| std::env::var("GITHUB_TOKEN").ok())
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Missing GitHub token (pass --token or set GITHUB_TOKEN)".to_string())?;
+
+    let api_url = opts
+        .api_url
+        .clone()
+        .or_else(|| std::env::var("GITHUB_API_URL").ok())
+        .unwrap_or_else(|| "https://api.github.com".into())
+        .trim_end_matches('/')
+        .to_string();
+
+    let head_sha = opts
+        .commit_sha
+        .clone()
+        .or(event_head)
+        .or_else(|| std::env::var("GITHUB_SHA").ok())
+        .or_else(|| local_git_head_sha(&opts.workspace));
+
+    let base_sha = opts.base_ref.clone().or(event_base);
+
+    Ok(GitHubEnv {
+        api_url,
+        repo,
+        pr_number,
+        token,
+        head_sha,
+        base_sha,
+    })
+}
+
+#[derive(Debug)]
+struct ExistingGhInlineComment {
+    id: u64,
+    fingerprint: String,
+    body: String,
+    already_resolved: bool,
+}
+
+async fn publish_github(
+    client: &Client,
+    report: &ExecutionReport,
+    opts: &PublishOptions,
+) -> Result<PublishOutcome, String> {
+    let mut env = resolve_github_env(opts)?;
+    let pr_url = format!("{}/repos/{}/pulls/{}", env.api_url, env.repo, env.pr_number);
+
+    // 1. Fetch PR metadata if head_sha is unknown, and fetch GitHub's canonical PR diff.
+    if env.head_sha.is_none() || env.base_sha.is_none() {
+        if let Ok(resp) = client
+            .get(&pr_url)
+            .bearer_auth(&env.token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if env.head_sha.is_none() {
+                        env.head_sha = val
+                            .get("head")
+                            .and_then(|h| h.get("sha"))
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string);
+                    }
+                    if env.base_sha.is_none() {
+                        env.base_sha = val
+                            .get("base")
+                            .and_then(|b| b.get("sha"))
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string);
+                    }
+                }
+            }
+        }
+    }
+
+    let remote_diff = match client
+        .get(&pr_url)
+        .bearer_auth(&env.token)
+        .header("Accept", "application/vnd.github.v3.diff")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
+        _ => None,
+    };
+
+    let diff_text = remote_diff
+        .filter(|d| !d.trim().is_empty())
+        .or_else(|| {
+            local_git_diff(
+                &opts.workspace,
+                env.base_sha.as_deref(),
+                env.head_sha.as_deref(),
+            )
+        })
+        .unwrap_or_default();
+    let diff_map = DiffLineMap::from_unified_diff(&diff_text);
+
+    // 2. Discover existing Clausura inline comments on this PR for deduplication & auto-resolve.
+    let existing_inline = list_github_inline_comments(client, &env).await;
+    let active_fps: HashSet<String> = existing_inline
+        .iter()
+        .filter(|c| !c.already_resolved)
+        .map(|c| c.fingerprint.clone())
+        .collect();
+
+    let current_fps: HashSet<String> = report.findings.iter().map(finding_fingerprint).collect();
+
+    // 3. Auto-mark stale findings resolved ONLY when the current run completed cleanly.
+    let mut resolved_stale = 0usize;
+    if report.status == RunStatus::Complete {
+        let short_sha = env
+            .head_sha
+            .as_deref()
+            .map(|s| &s[..s.len().min(7)])
+            .unwrap_or("HEAD");
+        for old in &existing_inline {
+            if !old.already_resolved && !current_fps.contains(&old.fingerprint) {
+                let updated_body = format!(
+                    "{}\n\n---\nResolved in `{short_sha}` {INLINE_RESOLVED_MARKER}",
+                    old.body.trim_end()
+                );
+                let patch_url = format!(
+                    "{}/repos/{}/pulls/comments/{}",
+                    env.api_url, env.repo, old.id
+                );
+                if let Ok(resp) = client
+                    .patch(&patch_url)
+                    .bearer_auth(&env.token)
+                    .header("Accept", "application/vnd.github+json")
+                    .json(&serde_json::json!({ "body": updated_body }))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        resolved_stale += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Partition current findings into new inline review comments vs overview fallback.
+    let (to_post, skipped_existing, mut fallback) = partition_findings(
+        &report.findings,
+        &diff_map,
+        ResolvedPlatform::GitHub,
+        &active_fps,
+        opts.max_inline_comments,
+    );
+
+    // 5. Submit Pull Request Review when there are new inline comments (or non-COMMENT event requested).
+    let desired_event = opts.event_policy.github_event(report);
+    let mut posted_inline = 0usize;
+    if !to_post.is_empty() || desired_event != "COMMENT" {
+        let comments_json: Vec<serde_json::Value> = to_post
+            .iter()
+            .map(|c| match c.anchor {
+                InlineAnchor::FullSpan {
+                    start_line,
+                    end_line,
+                } if start_line < end_line => serde_json::json!({
+                    "path": c.path,
+                    "side": "RIGHT",
+                    "start_line": start_line,
+                    "start_side": "RIGHT",
+                    "line": end_line,
+                    "body": c.body,
+                }),
+                InlineAnchor::FullSpan { end_line, .. }
+                | InlineAnchor::EndLineOnly { end_line, .. } => serde_json::json!({
+                    "path": c.path,
+                    "side": "RIGHT",
+                    "line": end_line,
+                    "body": c.body,
+                }),
+            })
+            .collect();
+
+        match submit_github_pr_review(client, &env, desired_event, &comments_json).await {
+            Ok(()) => {
+                posted_inline = to_post.len();
+            }
+            Err(err) => {
+                // Graceful degradation: if GitHub rejects inline coordinates (e.g. force-push
+                // race), fold all findings back into the overview comment so CI reporting still succeeds.
+                eprintln!(
+                    "Warning: inline PR review submission failed ({err}); falling back to top-level overview comment"
+                );
+                let posted_fps: HashSet<&str> =
+                    to_post.iter().map(|c| c.fingerprint.as_str()).collect();
+                for f in &report.findings {
+                    if posted_fps.contains(finding_fingerprint(f).as_str()) {
+                        fallback.push(f);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Upsert the top-level overview comment (`<!-- clausura-review -->`).
+    let overview_md = render_overview_comment(
+        report,
+        &opts.task_name,
+        posted_inline,
+        skipped_existing,
+        resolved_stale,
+        &fallback,
+    );
+    let (updated_overview, created_overview) =
+        upsert_github_overview_comment(client, &env, &overview_md).await?;
+
+    Ok(PublishOutcome {
+        platform: Some(ResolvedPlatform::GitHub),
+        posted_inline,
+        skipped_existing,
+        resolved_stale,
+        fallback_in_overview: fallback.len(),
+        updated_overview,
+        created_overview,
+        overview_markdown: overview_md,
+    })
+}
+
+async fn list_github_inline_comments(
+    client: &Client,
+    env: &GitHubEnv,
+) -> Vec<ExistingGhInlineComment> {
+    let mut out = Vec::new();
+    for page in 1..=10 {
+        let url = format!(
+            "{}/repos/{}/pulls/{}/comments?per_page=100&page={page}",
+            env.api_url, env.repo, env.pr_number
+        );
+        let Ok(resp) = client
+            .get(&url)
+            .bearer_auth(&env.token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(items) = resp.json::<Vec<serde_json::Value>>().await else {
+            break;
+        };
+        let count = items.len();
+        for item in items {
+            let Some(id) = item.get("id").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let Some(body) = item.get("body").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Some(fp) = extract_finding_fingerprint(body) {
+                out.push(ExistingGhInlineComment {
+                    id,
+                    fingerprint: fp,
+                    already_resolved: body.contains(INLINE_RESOLVED_MARKER),
+                    body: body.to_string(),
+                });
+            }
+        }
+        if count < 100 {
+            break;
+        }
+    }
+    out
+}
+
+async fn submit_github_pr_review(
+    client: &Client,
+    env: &GitHubEnv,
+    event: &str,
+    comments: &[serde_json::Value],
+) -> Result<(), String> {
+    let url = format!(
+        "{}/repos/{}/pulls/{}/reviews",
+        env.api_url, env.repo, env.pr_number
+    );
+    let build_payload = |ev: &str| {
+        let mut payload = serde_json::json!({
+            "event": ev,
+            "comments": comments,
+        });
+        if ev == "REQUEST_CHANGES" && comments.is_empty() {
+            payload["body"] = serde_json::json!("Clausura gating rules were violated.");
+        }
+        if let Some(ref sha) = env.head_sha {
+            payload["commit_id"] = serde_json::json!(sha);
+        }
+        payload
+    };
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(&env.token)
+        .header("Accept", "application/vnd.github+json")
+        .json(&build_payload(event))
+        .send()
+        .await
+        .map_err(|e| format!("GitHub review request failed: {e}"))?;
+
+    if resp.status().is_success() {
+        return Ok(());
+    }
+
+    let status = resp.status();
+    let err_body = resp.text().await.unwrap_or_default();
+
+    // If `APPROVE` or `REQUEST_CHANGES` failed with 422 (e.g. self-review restriction
+    // on `GITHUB_TOKEN`) and we have inline comments to deliver, retry once as `COMMENT`.
+    if status.as_u16() == 422 && event != "COMMENT" && !comments.is_empty() {
+        let retry = client
+            .post(&url)
+            .bearer_auth(&env.token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&build_payload("COMMENT"))
+            .send()
+            .await
+            .map_err(|e| format!("GitHub review fallback request failed: {e}"))?;
+        if retry.status().is_success() {
+            return Ok(());
+        }
+    }
+
+    Err(format!("HTTP {status}: {err_body}"))
+}
+
+async fn upsert_github_overview_comment(
+    client: &Client,
+    env: &GitHubEnv,
+    body: &str,
+) -> Result<(bool, bool), String> {
+    let mut existing_id: Option<u64> = None;
+    for page in 1..=10 {
+        let list_url = format!(
+            "{}/repos/{}/issues/{}/comments?per_page=100&page={page}",
+            env.api_url, env.repo, env.pr_number
+        );
+        let resp = client
+            .get(&list_url)
+            .bearer_auth(&env.token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| format!("Failed to list GitHub PR comments: {e}"))?;
+        if !resp.status().is_success() {
+            break;
+        }
+        let items: Vec<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse GitHub PR comments: {e}"))?;
+        let count = items.len();
+        for item in items {
+            if item
+                .get("body")
+                .and_then(|v| v.as_str())
+                .is_some_and(|b| b.contains(PR_COMMENT_MARKER))
+            {
+                existing_id = item.get("id").and_then(|v| v.as_u64());
+                break;
+            }
+        }
+        if existing_id.is_some() || count < 100 {
+            break;
+        }
+    }
+
+    if let Some(comment_id) = existing_id {
+        let patch_url = format!(
+            "{}/repos/{}/issues/comments/{comment_id}",
+            env.api_url, env.repo
+        );
+        let resp = client
+            .patch(&patch_url)
+            .bearer_auth(&env.token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&serde_json::json!({ "body": body }))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to update GitHub PR overview comment: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "Failed to PATCH GitHub PR comment {comment_id}: HTTP {status} {text}"
+            ));
+        }
+        Ok((true, false))
+    } else {
+        let post_url = format!(
+            "{}/repos/{}/issues/{}/comments",
+            env.api_url, env.repo, env.pr_number
+        );
+        let resp = client
+            .post(&post_url)
+            .bearer_auth(&env.token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&serde_json::json!({ "body": body }))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to create GitHub PR overview comment: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "Failed to POST GitHub PR comment: HTTP {status} {text}"
+            ));
+        }
+        Ok((false, true))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GitLab Merge Request Discussions publisher
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct GitLabEnv {
+    api_url: String,
+    project_encoded: String,
+    mr_iid: u64,
+    token: String,
+    base_sha: Option<String>,
+    start_sha: Option<String>,
+    head_sha: Option<String>,
+}
+
+fn url_encode_project(project: &str) -> String {
+    let mut out = String::with_capacity(project.len() + 8);
+    for b in project.trim().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn resolve_gitlab_env(opts: &PublishOptions) -> Result<GitLabEnv, String> {
+    let project = opts
+        .repo
+        .clone()
+        .or_else(|| std::env::var("CI_PROJECT_ID").ok())
+        .or_else(|| std::env::var("CI_PROJECT_PATH").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "Missing GitLab project (pass --repo <id-or-path> or set CI_PROJECT_ID / CI_PROJECT_PATH)"
+                .to_string()
+        })?;
+
+    let mr_iid = opts
+        .pr_number
+        .or_else(|| {
+            std::env::var("CI_MERGE_REQUEST_IID")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .ok_or_else(|| {
+            "Missing GitLab merge request IID (pass --pr <IID> or set CI_MERGE_REQUEST_IID)"
+                .to_string()
+        })?;
+
+    let token = opts
+        .token
+        .clone()
+        .or_else(|| std::env::var("GITLAB_TOKEN").ok())
+        .or_else(|| std::env::var("GL_TOKEN").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "Missing GitLab API token (pass --token or set GITLAB_TOKEN / GL_TOKEN)".to_string()
+        })?;
+
+    let api_url = opts
+        .api_url
+        .clone()
+        .or_else(|| std::env::var("CI_API_V4_URL").ok())
+        .unwrap_or_else(|| "https://gitlab.com/api/v4".into())
+        .trim_end_matches('/')
+        .to_string();
+
+    let head_sha = opts
+        .commit_sha
+        .clone()
+        .or_else(|| std::env::var("CI_COMMIT_SHA").ok())
+        .or_else(|| local_git_head_sha(&opts.workspace));
+    let base_sha = opts
+        .base_ref
+        .clone()
+        .or_else(|| std::env::var("CI_MERGE_REQUEST_DIFF_BASE_SHA").ok());
+    let start_sha = std::env::var("CI_MERGE_REQUEST_DIFF_START_SHA")
+        .ok()
+        .or_else(|| base_sha.clone());
+
+    Ok(GitLabEnv {
+        api_url,
+        project_encoded: url_encode_project(&project),
+        mr_iid,
+        token,
+        base_sha,
+        start_sha,
+        head_sha,
+    })
+}
+
+#[derive(Debug)]
+struct ExistingGlDiscussion {
+    discussion_id: String,
+    fingerprint: String,
+    resolved: bool,
+}
+
+async fn publish_gitlab(
+    client: &Client,
+    report: &ExecutionReport,
+    opts: &PublishOptions,
+) -> Result<PublishOutcome, String> {
+    let mut env = resolve_gitlab_env(opts)?;
+    let mr_base_url = format!(
+        "{}/projects/{}/merge_requests/{}",
+        env.api_url, env.project_encoded, env.mr_iid
+    );
+
+    // 1. Fetch MR diff_refs + changes from GitLab so `position` SHAs and hunk lines are exact.
+    let mut diff_chunks = String::new();
+    if let Ok(resp) = client
+        .get(format!("{mr_base_url}/changes"))
+        .header("PRIVATE-TOKEN", &env.token)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(refs) = val.get("diff_refs") {
+                    if let Some(b) = refs.get("base_sha").and_then(|v| v.as_str()) {
+                        env.base_sha = Some(b.to_string());
+                    }
+                    if let Some(s) = refs.get("start_sha").and_then(|v| v.as_str()) {
+                        env.start_sha = Some(s.to_string());
+                    }
+                    if let Some(h) = refs.get("head_sha").and_then(|v| v.as_str()) {
+                        env.head_sha = Some(h.to_string());
+                    }
+                }
+                if let Some(changes) = val.get("changes").and_then(|c| c.as_array()) {
+                    for ch in changes {
+                        let new_path = ch
+                            .get("new_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let deleted = ch
+                            .get("deleted_file")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let diff = ch.get("diff").and_then(|v| v.as_str()).unwrap_or_default();
+                        if !new_path.is_empty() && !diff.is_empty() {
+                            let _ = writeln!(diff_chunks, "diff --git a/{new_path} b/{new_path}");
+                            if deleted {
+                                let _ = writeln!(diff_chunks, "+++ /dev/null");
+                            } else {
+                                let _ = writeln!(diff_chunks, "+++ b/{new_path}");
+                            }
+                            diff_chunks.push_str(diff);
+                            if !diff.ends_with('\n') {
+                                diff_chunks.push('\n');
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if diff_chunks.trim().is_empty() {
+        diff_chunks = local_git_diff(
+            &opts.workspace,
+            env.base_sha.as_deref(),
+            env.head_sha.as_deref(),
+        )
+        .unwrap_or_default();
+    }
+    let diff_map = DiffLineMap::from_unified_diff(&diff_chunks);
+
+    // 2. Fetch existing discussions for fingerprint dedup & auto-resolve.
+    let existing = list_gitlab_discussions(client, &mr_base_url, &env.token).await;
+    let active_fps: HashSet<String> = existing
+        .iter()
+        .filter(|d| !d.resolved)
+        .map(|d| d.fingerprint.clone())
+        .collect();
+    let current_fps: HashSet<String> = report.findings.iter().map(finding_fingerprint).collect();
+
+    let mut resolved_stale = 0usize;
+    if report.status == RunStatus::Complete {
+        for disc in &existing {
+            if !disc.resolved && !current_fps.contains(&disc.fingerprint) {
+                let resolve_url = format!("{mr_base_url}/discussions/{}", disc.discussion_id);
+                if let Ok(resp) = client
+                    .put(&resolve_url)
+                    .header("PRIVATE-TOKEN", &env.token)
+                    .json(&serde_json::json!({ "resolved": true }))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        resolved_stale += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Partition and post new inline discussions.
+    let (to_post, skipped_existing, mut fallback) = partition_findings(
+        &report.findings,
+        &diff_map,
+        ResolvedPlatform::GitLab,
+        &active_fps,
+        opts.max_inline_comments,
+    );
+
+    let mut posted_inline = 0usize;
+    if let (Some(base_sha), Some(start_sha), Some(head_sha)) = (
+        env.base_sha.as_deref(),
+        env.start_sha.as_deref(),
+        env.head_sha.as_deref(),
+    ) {
+        let mut failed_fps = HashSet::new();
+        for c in &to_post {
+            let new_line = match c.anchor {
+                InlineAnchor::FullSpan { end_line, .. }
+                | InlineAnchor::EndLineOnly { end_line, .. } => end_line,
+            };
+            let payload = serde_json::json!({
+                "body": c.body,
+                "position": {
+                    "position_type": "text",
+                    "base_sha": base_sha,
+                    "start_sha": start_sha,
+                    "head_sha": head_sha,
+                    "old_path": c.path,
+                    "new_path": c.path,
+                    "new_line": new_line,
+                }
+            });
+            match client
+                .post(format!("{mr_base_url}/discussions"))
+                .header("PRIVATE-TOKEN", &env.token)
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    posted_inline += 1;
+                }
+                _ => {
+                    failed_fps.insert(c.fingerprint.clone());
+                }
+            }
+        }
+        if !failed_fps.is_empty() {
+            for f in &report.findings {
+                if failed_fps.contains(&finding_fingerprint(f)) {
+                    fallback.push(f);
+                }
+            }
+        }
+    } else if !to_post.is_empty() {
+        let posted_fps: HashSet<&str> = to_post.iter().map(|c| c.fingerprint.as_str()).collect();
+        for f in &report.findings {
+            if posted_fps.contains(finding_fingerprint(f).as_str()) {
+                fallback.push(f);
+            }
+        }
+    }
+
+    // 4. Upsert top-level MR overview note (`<!-- clausura-review -->`).
+    let overview_md = render_overview_comment(
+        report,
+        &opts.task_name,
+        posted_inline,
+        skipped_existing,
+        resolved_stale,
+        &fallback,
+    );
+    let (updated_overview, created_overview) =
+        upsert_gitlab_overview_note(client, &mr_base_url, &env.token, &overview_md).await?;
+
+    Ok(PublishOutcome {
+        platform: Some(ResolvedPlatform::GitLab),
+        posted_inline,
+        skipped_existing,
+        resolved_stale,
+        fallback_in_overview: fallback.len(),
+        updated_overview,
+        created_overview,
+        overview_markdown: overview_md,
+    })
+}
+
+async fn list_gitlab_discussions(
+    client: &Client,
+    mr_base_url: &str,
+    token: &str,
+) -> Vec<ExistingGlDiscussion> {
+    let mut out = Vec::new();
+    for page in 1..=10 {
+        let url = format!("{mr_base_url}/discussions?per_page=100&page={page}");
+        let Ok(resp) = client.get(&url).header("PRIVATE-TOKEN", token).send().await else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(items) = resp.json::<Vec<serde_json::Value>>().await else {
+            break;
+        };
+        let count = items.len();
+        for item in items {
+            let Some(disc_id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(notes) = item.get("notes").and_then(|n| n.as_array()) else {
+                continue;
+            };
+            let Some(first_note) = notes.first() else {
+                continue;
+            };
+            let Some(body) = first_note.get("body").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Some(fp) = extract_finding_fingerprint(body) {
+                let resolved = first_note
+                    .get("resolved")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                out.push(ExistingGlDiscussion {
+                    discussion_id: disc_id.to_string(),
+                    fingerprint: fp,
+                    resolved,
+                });
+            }
+        }
+        if count < 100 {
+            break;
+        }
+    }
+    out
+}
+
+async fn upsert_gitlab_overview_note(
+    client: &Client,
+    mr_base_url: &str,
+    token: &str,
+    body: &str,
+) -> Result<(bool, bool), String> {
+    let mut existing_id: Option<u64> = None;
+    for page in 1..=10 {
+        let url = format!("{mr_base_url}/notes?per_page=100&page={page}");
+        let resp = client
+            .get(&url)
+            .header("PRIVATE-TOKEN", token)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to list GitLab MR notes: {e}"))?;
+        if !resp.status().is_success() {
+            break;
+        }
+        let items: Vec<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse GitLab MR notes: {e}"))?;
+        let count = items.len();
+        for item in items {
+            if item
+                .get("body")
+                .and_then(|v| v.as_str())
+                .is_some_and(|b| b.contains(PR_COMMENT_MARKER))
+            {
+                existing_id = item.get("id").and_then(|v| v.as_u64());
+                break;
+            }
+        }
+        if existing_id.is_some() || count < 100 {
+            break;
+        }
+    }
+
+    if let Some(note_id) = existing_id {
+        let put_url = format!("{mr_base_url}/notes/{note_id}");
+        let resp = client
+            .put(&put_url)
+            .header("PRIVATE-TOKEN", token)
+            .json(&serde_json::json!({ "body": body }))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to update GitLab MR overview note: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "Failed to PUT GitLab MR note {note_id}: HTTP {status} {text}"
+            ));
+        }
+        Ok((true, false))
+    } else {
+        let post_url = format!("{mr_base_url}/notes");
+        let resp = client
+            .post(&post_url)
+            .header("PRIVATE-TOKEN", token)
+            .json(&serde_json::json!({ "body": body }))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to create GitLab MR overview note: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "Failed to POST GitLab MR note: HTTP {status} {text}"
+            ));
+        }
+        Ok((false, true))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit & Wiremock tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Location;
+    use uuid::Uuid;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SAMPLE_DIFF: &str = "\
+diff --git a/src/db.rs b/src/db.rs
+index 1111111..2222222 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -8,5 +8,6 @@ fn query(id: &str) {
+     let prefix = \"u_\";
+-    let q = \"SELECT 1\";
++    let q = format!(\"SELECT * FROM users WHERE id = '{}'\", id);
++    exec(&q);
+     println!(\"done\");
+ }
+";
+
+    fn sample_finding(
+        rule_id: &str,
+        file: &str,
+        start: u32,
+        end: u32,
+        evidence: &str,
+        suggestion: Option<&str>,
+    ) -> Finding {
+        Finding {
+            id: Uuid::new_v4(),
+            rule_id: rule_id.into(),
+            severity: Severity::Error,
+            message: format!("Issue {rule_id}"),
+            location: Some(Location {
+                file: file.into(),
+                line_start: start,
+                line_end: end,
+                column_start: 1,
+                column_end: 1,
+            }),
+            evidence: evidence.into(),
+            suggestion: suggestion.map(str::to_string),
+        }
+    }
+
+    fn make_report(findings: Vec<Finding>, status: RunStatus, exit_code: u32) -> ExecutionReport {
+        ExecutionReport {
+            task_id: "test-task".into(),
+            exit_code,
+            findings,
+            cost_usd: Some(0.0025),
+            token_usage: Usage {
+                input_tokens: 800,
+                output_tokens: 200,
+                total_tokens: 1000,
+            },
+            duration_ms: 1500,
+            snapshot_id: None,
+            errors: vec![],
+            violations: vec![],
+            status,
+            incomplete_reason: (status == RunStatus::Incomplete)
+                .then_some(IncompleteReason::IterationLimit),
+            verification: None,
+        }
+    }
+
+    #[test]
+    fn test_diff_line_map_classifies_full_span_partial_and_outside() {
+        let map = DiffLineMap::from_unified_diff(SAMPLE_DIFF);
+        // Hunk covers new lines 8..=13.
+        assert_eq!(
+            map.classify("src/db.rs", 10, 11),
+            Some(InlineAnchor::FullSpan {
+                start_line: 10,
+                end_line: 11
+            })
+        );
+        // Span starting at line 5 (before hunk start 8) and ending at 10 (inside hunk)
+        // must downgrade to EndLineOnly so a 1-click suggestion never corrupts lines 5..9.
+        assert_eq!(
+            map.classify("./src/db.rs", 5, 10),
+            Some(InlineAnchor::EndLineOnly {
+                end_line: 10,
+                orig_start: 5,
+                orig_end: 10,
+            })
+        );
+        // Unchanged blast-radius file is outside diff hunks.
+        assert_eq!(map.classify("src/caller.rs", 20, 20), None);
+    }
+
+    #[test]
+    fn test_end_line_only_never_emits_applyable_suggestion_fence() {
+        let f = sample_finding(
+            "sql-injection",
+            "src/db.rs",
+            5,
+            10,
+            "format!",
+            Some("let safe = 1;"),
+        );
+        let body = format_inline_comment(
+            &f,
+            "deadbeef00112233",
+            InlineAnchor::EndLineOnly {
+                end_line: 10,
+                orig_start: 5,
+                orig_end: 10,
+            },
+            ResolvedPlatform::GitHub,
+        );
+        assert!(!body.contains("```suggestion"));
+        assert!(body.contains("Suggested replacement for lines 5–10"));
+
+        let gl_full = format_inline_comment(
+            &f,
+            "deadbeef00112233",
+            InlineAnchor::FullSpan {
+                start_line: 9,
+                end_line: 11,
+            },
+            ResolvedPlatform::GitLab,
+        );
+        assert!(gl_full.contains("```suggestion:-2+0\nlet safe = 1;\n```"));
+    }
+
+    #[tokio::test]
+    async fn test_github_publish_dedups_existing_posts_new_and_resolves_stale() {
+        let server = MockServer::start().await;
+
+        let active_kept = sample_finding("xss", "src/db.rs", 9, 9, "kept_ev", None);
+        let new_in_hunk = sample_finding(
+            "sql-injection",
+            "src/db.rs",
+            10,
+            11,
+            "new_ev",
+            Some("    let q = \"SELECT * FROM users WHERE id = $1\";\n    exec_param(&q, id);"),
+        );
+        let outside_diff =
+            sample_finding("blast-radius", "src/caller.rs", 44, 44, "caller()", None);
+        let stale_fixed = sample_finding("old-bug", "src/db.rs", 12, 12, "old_ev", None);
+
+        let fp_kept = finding_fingerprint(&active_kept);
+        let fp_new = finding_fingerprint(&new_in_hunk);
+        let fp_stale = finding_fingerprint(&stale_fixed);
+
+        // PR diff endpoint
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/pulls/42"))
+            .and(header("Accept", "application/vnd.github.v3.diff"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SAMPLE_DIFF))
+            .mount(&server)
+            .await;
+
+        // Existing inline comments: `fp_kept` (still present) + `fp_stale` (now fixed)
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/pulls/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 101,
+                    "body": format!("<!-- clausura-finding:{fp_kept} -->\n**Error · `xss`**")
+                },
+                {
+                    "id": 102,
+                    "body": format!("<!-- clausura-finding:{fp_stale} -->\n**Error · `old-bug`**")
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        // Expect stale comment 102 to be PATCHed with resolved marker
+        Mock::given(method("PATCH"))
+            .and(path("/repos/acme/app/pulls/comments/102"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 102})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Expect exactly 1 new PR Review submission containing ONLY `new_in_hunk`
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/app/pulls/42/reviews"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 500})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Existing overview issue comment -> should be PATCHed in place
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 900,
+                    "body": "<!-- clausura-review -->\nOld summary"
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/acme/app/issues/comments/900"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 900})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let report = make_report(
+            vec![active_kept, new_in_hunk, outside_diff],
+            RunStatus::Complete,
+            1,
+        );
+        let opts = PublishOptions {
+            platform: ReviewPlatform::GitHub,
+            repo: Some("acme/app".into()),
+            pr_number: Some(42),
+            token: Some("ghs_test".into()),
+            api_url: Some(server.uri()),
+            commit_sha: Some("abcdef1234567890".into()),
+            base_ref: None,
+            workspace: PathBuf::from("."),
+            task_name: "sec-review".into(),
+            event_policy: ReviewEventPolicy::Comment,
+            max_inline_comments: 30,
+            dry_run: false,
+        };
+
+        let outcome = publish_review(&report, &opts).await.unwrap();
+        assert_eq!(outcome.posted_inline, 1);
+        assert_eq!(outcome.skipped_existing, 1);
+        assert_eq!(outcome.resolved_stale, 1);
+        assert_eq!(outcome.fallback_in_overview, 1);
+        assert!(outcome.updated_overview);
+        assert!(!outcome.created_overview);
+        assert!(outcome
+            .overview_markdown
+            .contains("#### Findings Outside Diff Hunks"));
+        assert!(outcome.overview_markdown.contains("`src/caller.rs:44`"));
+
+        // Verify the POST /reviews payload had multi-line coordinates + ```suggestion fence
+        let requests = server.received_requests().await.unwrap();
+        let review_req = requests
+            .iter()
+            .find(|r| r.url.path() == "/repos/acme/app/pulls/42/reviews")
+            .expect("review POST recorded");
+        let payload: serde_json::Value = serde_json::from_slice(&review_req.body).unwrap();
+        assert_eq!(payload["event"], "COMMENT");
+        assert_eq!(payload["commit_id"], "abcdef1234567890");
+        let comments = payload["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0]["path"], "src/db.rs");
+        assert_eq!(comments[0]["start_line"], 10);
+        assert_eq!(comments[0]["line"], 11);
+        let body_str = comments[0]["body"].as_str().unwrap();
+        assert!(body_str.contains(&fp_new));
+        assert!(body_str.contains("```suggestion\n"));
+    }
+
+    #[tokio::test]
+    async fn test_incomplete_run_never_marks_existing_threads_resolved() {
+        let server = MockServer::start().await;
+        let stale = sample_finding("old-bug", "src/db.rs", 12, 12, "old_ev", None);
+        let fp_stale = finding_fingerprint(&stale);
+
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SAMPLE_DIFF))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/pulls/7/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 202,
+                    "body": format!("<!-- clausura-finding:{fp_stale} -->\n**Error · `old-bug`**")
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/issues/7/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/app/issues/7/comments"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 999})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Incomplete run with 0 findings must NOT resolve comment 202!
+        let report = make_report(vec![], RunStatus::Incomplete, 2);
+        let opts = PublishOptions {
+            platform: ReviewPlatform::GitHub,
+            repo: Some("acme/app".into()),
+            pr_number: Some(7),
+            token: Some("ghs_test".into()),
+            api_url: Some(server.uri()),
+            commit_sha: Some("1234567".into()),
+            ..Default::default()
+        };
+
+        let outcome = publish_review(&report, &opts).await.unwrap();
+        assert_eq!(outcome.resolved_stale, 0);
+        assert!(outcome.created_overview);
+    }
+
+    #[tokio::test]
+    async fn test_gitlab_publish_posts_inline_discussion_resolves_stale_and_creates_note() {
+        let server = MockServer::start().await;
+
+        let new_f = sample_finding(
+            "sql-injection",
+            "src/db.rs",
+            10,
+            11,
+            "new_ev",
+            Some("    exec_safe(id);"),
+        );
+        let stale_f = sample_finding("old-bug", "src/db.rs", 12, 12, "old_ev", None);
+        let fp_stale = finding_fingerprint(&stale_f);
+
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/merge_requests/15/changes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "diff_refs": {
+                    "base_sha": "aaa111",
+                    "start_sha": "bbb222",
+                    "head_sha": "ccc333"
+                },
+                "changes": [{
+                    "old_path": "src/db.rs",
+                    "new_path": "src/db.rs",
+                    "deleted_file": false,
+                    "diff": "@@ -8,5 +8,6 @@ fn query(id: &str) {\n     let prefix = \"u_\";\n-    let q = \"SELECT 1\";\n+    let q = format!(\"SELECT * FROM users WHERE id = '{}'\", id);\n+    exec(&q);\n     println!(\"done\");\n }\n"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/v4/projects/acme%2Fapp/merge_requests/15/discussions",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "disc-old",
+                    "notes": [{
+                        "id": 1,
+                        "resolved": false,
+                        "body": format!("<!-- clausura-finding:{fp_stale} -->\nold")
+                    }]
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path(
+                "/api/v4/projects/acme%2Fapp/merge_requests/15/discussions/disc-old",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "disc-old"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/v4/projects/acme%2Fapp/merge_requests/15/discussions",
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "disc-new"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/merge_requests/15/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/acme%2Fapp/merge_requests/15/notes"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 77})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let report = make_report(vec![new_f], RunStatus::Complete, 1);
+        let opts = PublishOptions {
+            platform: ReviewPlatform::GitLab,
+            repo: Some("acme/app".into()),
+            pr_number: Some(15),
+            token: Some("glpat-test".into()),
+            api_url: Some(format!("{}/api/v4", server.uri())),
+            ..Default::default()
+        };
+
+        let outcome = publish_review(&report, &opts).await.unwrap();
+        assert_eq!(outcome.posted_inline, 1);
+        assert_eq!(outcome.resolved_stale, 1);
+        assert!(outcome.created_overview);
+
+        let requests = server.received_requests().await.unwrap();
+        let disc_req = requests
+            .iter()
+            .find(|r| {
+                r.method.as_str() == "POST"
+                    && r.url.path() == "/api/v4/projects/acme%2Fapp/merge_requests/15/discussions"
+            })
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&disc_req.body).unwrap();
+        assert_eq!(payload["position"]["new_line"], 11);
+        assert!(payload["body"]
+            .as_str()
+            .unwrap()
+            .contains("```suggestion:-1+0\n    exec_safe(id);\n```"));
+    }
+}

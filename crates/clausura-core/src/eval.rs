@@ -1167,6 +1167,7 @@ async fn run_once(
         &config,
         ExecutionOptions {
             preserve_archives: true,
+            ..Default::default()
         },
     )
     .await;
@@ -1205,6 +1206,7 @@ mod tests {
             message: "m".into(),
             location: None,
             evidence: "e".into(),
+            suggestion: None,
         }
     }
 

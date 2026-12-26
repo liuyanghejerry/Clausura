@@ -22,6 +22,7 @@ class ActionTests(unittest.TestCase):
                 "args = sys.argv[1:]\n"
                 "print(json.dumps({'args': args, 'model': os.environ.get('CLAUSURA_MODEL'), "
                 "'vendor': os.environ.get('CLAUSURA_VENDOR'), "
+                "'github_token': os.environ.get('GITHUB_TOKEN'), "
                 "'max_iterations': os.environ.get('CLAUSURA_MAX_ITERATIONS')}))\n"
                 "code = int(os.environ['TEST_EXIT'])\n"
                 "if code != 3:\n"
@@ -86,6 +87,22 @@ class ActionTests(unittest.TestCase):
         self.assertIn("--shard-cache-dir", call["args"])
         idx = call["args"].index("--shard-cache-dir")
         self.assertEqual(call["args"][idx + 1], ".clausura-cache/shards")
+
+    def test_post_pr_comment_enables_native_publish_without_leaking_token_in_argv(self):
+        call = self.run_review(
+            0,
+            {
+                "INPUT_POST_PR_COMMENT": "true",
+                "INPUT_REVIEW_EVENT": "auto",
+                "INPUT_GITHUB_TOKEN": "ghs_secret_token_123",
+            },
+        )
+        self.assertIn("--publish-review", call["args"])
+        idx = call["args"].index("--review-event")
+        self.assertEqual(call["args"][idx + 1], "auto")
+        self.assertEqual(call["github_token"], "ghs_secret_token_123")
+        for arg in call["args"]:
+            self.assertNotIn("ghs_secret_token_123", arg)
 
 
 if __name__ == "__main__":

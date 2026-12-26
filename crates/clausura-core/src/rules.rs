@@ -216,6 +216,7 @@ mod tests {
             message: "test".into(),
             location: None,
             evidence: "".into(),
+            suggestion: None,
         }
     }
 
@@ -408,6 +409,7 @@ mod tests {
                 column_end: 1,
             }),
             evidence: String::new(),
+            suggestion: None,
         };
         let findings = vec![
             mk_at("src/api/handler.rs"),

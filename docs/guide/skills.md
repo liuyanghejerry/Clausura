@@ -94,7 +94,8 @@ For each finding, output:
     "line_end": 15,
     "column_start": 13,
     "column_end": 62
-  }
+  },
+  "suggestion": "  const sql = \"SELECT * FROM users WHERE name = ?\";"
 }
 ```
 ```
@@ -166,7 +167,8 @@ A good skill file:
 2. **Specifies severities** — teaches the LLM a consistent severity scheme
 3. **Shows output format** — includes an example finding so the LLM knows the expected JSON shape
 4. **Includes `location` guidance** — tells the LLM to report file/line when possible
-5. **Keeps scope narrow** — one skill per domain (security, i18n, Vue conventions, etc.)
+5. **Guides optional `suggestion` fixes** — asks for exact replacement lines for `line_start..=line_end` (preserving indentation, no Markdown fences) when a local fix is unambiguous, while omitting `suggestion` for multi-file changes
+6. **Keeps scope narrow** — one skill per domain (security, i18n, Vue conventions, etc.)
 
 ### Example: Team Coding Standard Skill
 

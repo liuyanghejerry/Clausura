@@ -48,9 +48,13 @@ inputs:
     description: 'Optional content-addressed shard cache directory (pair with actions/cache to skip unchanged shards on follow-up PR commits)'
     required: false
   post_pr_comment:
-    description: 'Post or update a Markdown review summary comment on the pull request'
+    description: 'Publish inline PR review comments (with suggested fixes) and update the overview comment on the pull request'
     required: false
     default: 'false'
+  review_event:
+    description: 'GitHub PR review event policy when post_pr_comment is true: comment (default), auto, request-changes, or approve'
+    required: false
+    default: 'comment'
   github_token:
     description: 'GitHub token with pull-requests:write permission (used when post_pr_comment is true)'
     required: false
@@ -156,6 +160,7 @@ runs:
         INPUT_TIMEOUT: ${{ inputs.timeout }}
         INPUT_MAX_ITERATIONS: ${{ inputs.max_iterations }}
         INPUT_POST_PR_COMMENT: ${{ inputs.post_pr_comment }}
+        INPUT_REVIEW_EVENT: ${{ inputs.review_event }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
       run: bash "$GITHUB_ACTION_PATH/scripts/run-action.sh"
 

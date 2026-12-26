@@ -133,12 +133,21 @@ This happens when the LLM calls a tool, isn't satisfied with the result, calls i
 
 **Symptom:** Error message says "X of Y finding(s) failed to match the Finding schema."
 
-The LLM produced JSON that doesn't match Clausura's expected finding format. Required fields: `rule_id`, `severity`, `message`, `evidence`. Optional: `location`.
+The LLM produced JSON that doesn't match Clausura's expected finding format. Required fields: `rule_id`, `severity`, `message`. Optional: `evidence`, `location`, `suggestion`.
 
 **Fixes:**
 - Include an example finding in your `prompt_template` showing the exact format
 - Use a more capable model that follows JSON schemas reliably
 - Check if the LLM is wrapping findings in extra nesting or using wrong field names
+
+### Inline PR/MR review comments not appearing (or appearing only in the overview)
+
+**Symptom:** `post_pr_comment: 'true'` or `--publish-review` ran, but inline diff threads did not appear on the PR/MR.
+
+- **Missing token permissions.** GitHub Actions jobs require `permissions: { contents: read, pull-requests: write }`. GitLab CI jobs require `GITLAB_TOKEN` (a Project or Group Access Token with `api` scope; default `CI_JOB_TOKEN` cannot create MR discussions).
+- **Finding is outside diff hunks.** GitHub and GitLab only allow inline diff threads on lines inside changed unified diff hunks. Findings on unchanged 1-hop caller files (`blast_radius`) or file-level findings (`line_start == 0`) are automatically placed under **Findings Outside Diff Hunks** in the top-level `<!-- clausura-review -->` overview comment so nothing is dropped.
+- **Finding already has an active thread from an earlier commit.** Clausura deduplicates inline threads across pushes using `<!-- clausura-finding:<fingerprint> -->` so follow-up commits don't spam duplicate threads.
+- **Preview classification locally.** Run `clausura publish --sarif clausura-output.sarif --summary summary.json --dry-run` to inspect how many findings are inline-eligible vs routed to the overview without making API calls.
 
 ### "Command not in allowlist" (shell_exec error)
 
@@ -166,9 +175,16 @@ clausura run --dry-run
 
 ## Debugging Strategies
 
-### 1. Use `--log-format pretty`
+### 1. Run `clausura check` (or `clausura run --log-format pretty`) locally
 
-By default, logs are JSON (designed for CI log processors). For local debugging:
+For interactive local debugging with colored findings and `- / +` suggested-fix previews (without writing `clausura-output.sarif`):
+
+```bash
+clausura check --staged     # or --base origin/main
+clausura check -v           # include live agent loop progress logs
+```
+
+When running `clausura run`, switch from default JSON logs to human-readable logs with:
 
 ```bash
 clausura run --log-format pretty

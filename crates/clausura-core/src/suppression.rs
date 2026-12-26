@@ -19,6 +19,140 @@ pub struct SuppressedFinding {
     pub reason: String,
 }
 
+/// Maximum number of source lines a single inline `suggestion` may replace.
+const MAX_SUGGESTION_SPAN_LINES: u32 = 200;
+
+/// Normalize raw LLM suggestion text:
+/// - convert CRLF to LF;
+/// - strip an outer markdown code fence (` ```suggestion ... ``` ` or ` ```lang ... ``` `)
+///   when the entire string is wrapped in one;
+/// - strip at most one trailing newline (replacement blocks represent whole lines);
+/// - return `None` when empty or whitespace-only so placeholder `""` values
+///   never turn into line-deletion edits.
+pub fn clean_suggestion_text(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n");
+    let stripped_fence = strip_outer_code_fence(&normalized);
+    let cleaned = stripped_fence
+        .strip_suffix('\n')
+        .unwrap_or(stripped_fence)
+        .to_string();
+    if cleaned.trim().is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn strip_outer_code_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    let fence_len = trimmed.bytes().take_while(|&b| b == b'`').count();
+    if fence_len < 3 {
+        return text;
+    }
+    let fence = &trimmed[..fence_len];
+    let Some(first_nl) = trimmed.find('\n') else {
+        return text;
+    };
+    let rest = &trimmed[first_nl + 1..];
+    let Some(last_nl) = rest.rfind('\n') else {
+        // Single-line fence without closing newline: ` ```lang\n``` `
+        if rest.trim() == fence {
+            return "";
+        }
+        return text;
+    };
+    if rest[last_nl + 1..].trim() == fence {
+        &rest[..last_nl]
+    } else {
+        text
+    }
+}
+
+/// Validate and sanitize `finding.suggestion` against workspace source files.
+///
+/// Clears `finding.suggestion = None` (keeping the finding itself intact for
+/// gating) whenever:
+/// - `location` is missing, file-level (`line_start == 0`), or spans > 200 lines;
+/// - `location.file` escapes the workspace, does not exist, or `line_end` exceeds
+///   the file's actual line count;
+/// - the suggestion text is empty/whitespace-only or identical to the existing
+///   lines `line_start..=line_end` (no-op edit).
+pub fn sanitize_finding_suggestions(workspace: &Path, findings: &mut [Finding]) {
+    let canonical_root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut file_cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
+
+    for finding in findings.iter_mut() {
+        let Some(raw_suggestion) = finding.suggestion.take() else {
+            continue;
+        };
+        let Some(cleaned) = clean_suggestion_text(&raw_suggestion) else {
+            continue;
+        };
+        let Some(ref mut loc) = finding.location else {
+            continue;
+        };
+        if loc.line_start == 0 {
+            continue;
+        }
+        if loc.line_end < loc.line_start {
+            loc.line_end = loc.line_start;
+        }
+        let span = loc.line_end - loc.line_start + 1;
+        if span > MAX_SUGGESTION_SPAN_LINES {
+            tracing::warn!(
+                rule_id = %finding.rule_id,
+                file = %loc.file,
+                span,
+                "dropping oversized finding suggestion exceeding line span limit"
+            );
+            continue;
+        }
+
+        let rel = loc.file.trim().trim_start_matches("./").replace('\\', "/");
+        let lines_opt = file_cache.entry(rel.clone()).or_insert_with(|| {
+            let full = canonical_root.join(&rel);
+            let canon = full.canonicalize().ok()?;
+            if !canon.starts_with(&canonical_root) {
+                return None;
+            }
+            let content = fs::read_to_string(canon).ok()?;
+            Some(content.lines().map(str::to_string).collect())
+        });
+
+        let Some(lines) = lines_opt else {
+            tracing::warn!(
+                rule_id = %finding.rule_id,
+                file = %loc.file,
+                "dropping finding suggestion because target file could not be read inside workspace"
+            );
+            continue;
+        };
+
+        let start_idx = (loc.line_start as usize).saturating_sub(1);
+        let end_idx = loc.line_end as usize;
+        if end_idx > lines.len() || start_idx >= end_idx {
+            tracing::warn!(
+                rule_id = %finding.rule_id,
+                file = %loc.file,
+                line_start = loc.line_start,
+                line_end = loc.line_end,
+                file_lines = lines.len(),
+                "dropping finding suggestion with out-of-bounds line range"
+            );
+            continue;
+        }
+
+        let original = lines[start_idx..end_idx].join("\n");
+        if cleaned == original {
+            continue;
+        }
+
+        finding.suggestion = Some(cleaned);
+    }
+}
+
 /// Filter out findings suppressed by an inline `clausura-ignore:` directive on
 /// the finding's `line_start` or immediately preceding line (`line_start - 1`).
 ///
@@ -286,7 +420,65 @@ mod tests {
                 column_end: 1,
             }),
             evidence: evidence.into(),
+            suggestion: None,
         }
+    }
+
+    #[test]
+    fn test_sanitize_finding_suggestions_validates_bounds_fences_and_noops() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("db.rs"),
+            "fn run(id: &str) {\n    let q = format!(\"SELECT * FROM u WHERE id = '{}'\", id);\n    exec(&q);\n}\n",
+        )
+        .unwrap();
+
+        let mut valid_fenced = mk_finding("sql-injection", "src/db.rs", 2, "format!");
+        valid_fenced.suggestion =
+            Some("```suggestion\n    let q = \"SELECT * FROM u WHERE id = $1\";\n```\n".into());
+
+        let mut noop = mk_finding("sql-injection", "src/db.rs", 2, "format!");
+        noop.suggestion =
+            Some("    let q = format!(\"SELECT * FROM u WHERE id = '{}'\", id);".into());
+
+        let mut out_of_bounds = mk_finding("sql-injection", "src/db.rs", 99, "format!");
+        out_of_bounds.suggestion = Some("    fixed();".into());
+
+        let mut empty_placeholder = mk_finding("sql-injection", "src/db.rs", 2, "format!");
+        empty_placeholder.suggestion = Some("   \n ".into());
+
+        let mut traversal = mk_finding("sql-injection", "../outside.rs", 1, "x");
+        traversal.suggestion = Some("fixed".into());
+
+        let mut findings = vec![
+            valid_fenced,
+            noop,
+            out_of_bounds,
+            empty_placeholder,
+            traversal,
+        ];
+        sanitize_finding_suggestions(tmp.path(), &mut findings);
+
+        assert_eq!(
+            findings[0].suggestion.as_deref(),
+            Some("    let q = \"SELECT * FROM u WHERE id = $1\";")
+        );
+        assert!(findings[1].suggestion.is_none(), "no-op must be dropped");
+        assert!(
+            findings[2].suggestion.is_none(),
+            "out-of-bounds line must drop suggestion while preserving finding"
+        );
+        assert_eq!(findings[2].rule_id, "sql-injection");
+        assert!(
+            findings[3].suggestion.is_none(),
+            "whitespace-only placeholder must never become a deletion suggestion"
+        );
+        assert!(
+            findings[4].suggestion.is_none(),
+            "workspace-escaping file path must be rejected"
+        );
     }
 
     #[test]

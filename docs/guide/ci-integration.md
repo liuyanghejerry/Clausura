@@ -66,8 +66,57 @@ when report upload succeeds.
 Use `artifact_name` to give each invocation a unique name in matrix jobs or when
 running multiple reviews in one job. Set `upload_artifact: 'false'` to manage
 artifacts yourself (for example on GitHub Enterprise Server). Outputs `exit_code`,
-`sarif`, and `summary` are available to subsequent steps. Omitted model/vendor/
+`sarif`, `summary`, and `markdown` are available to subsequent steps. Omitted model/vendor/
 budget inputs preserve the caller's environment and YAML settings.
+
+### Inline PR Review Comments & One-Click Suggested Fixes
+
+Set `post_pr_comment: 'true'` and grant `pull-requests: write` (see
+[`examples/github-actions-inline-review.yml`](../../examples/github-actions-inline-review.yml))
+to publish inline Pull Request Review threads directly on changed diff lines
+(including one-click ```` ```suggestion ```` blocks when the finding carries a
+validated local fix) alongside an idempotent top-level overview comment:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+```
+
+```yaml
+      - name: Review committed PR changes
+        id: clausura
+        uses: liuyanghejerry/Clausura@v2
+        with:
+          config: .clausura.yaml
+          api_key: ${{ secrets.LLM_API_KEY }}
+          base: ${{ github.event.pull_request.base.sha }}
+          post_pr_comment: 'true'
+          review_event: comment   # comment (default) | auto | request-changes | approve
+```
+
+| `review_event` | GitHub Review Event | When to use |
+|---|---|---|
+| `comment` (default) | Always `COMMENT` | Recommended. CI status check (`exit_code`) remains the sole merge gate; avoids `GITHUB_TOKEN` self-review 422 errors and sticky `REQUEST_CHANGES` blocks. |
+| `auto` | `REQUEST_CHANGES` on exit 1, `APPROVE` on clean exit 0, `COMMENT` on exit >= 2 | Dedicated bot PAT / GitHub App identity where PR review state is part of branch protection (auto-falls back to `COMMENT` if GitHub rejects self-review). |
+| `request-changes` | `REQUEST_CHANGES` when findings/violations exist, else `COMMENT` | Bot identity that should block via review state without auto-approving clean PRs. |
+| `approve` | Always `APPROVE` | Custom advisory workflows. |
+
+**Cross-push lifecycle & diff-hunk safety:**
+- **Diff-hunk validation**: inline comments and multi-line ```` ```suggestion ```` blocks are anchored only when `line_start..=line_end` fall within a single `RIGHT`-side diff hunk. Partial-hunk spans degrade to non-applyable code blocks (preventing partial line overwrites), and findings outside diff hunks (such as 1-hop unchanged callers) are automatically listed in the top-level overview comment.
+- **Deduplication & auto-resolution**: re-runs skip already-active inline findings matching `<!-- clausura-finding:<fp> -->`, update the top-level `<!-- clausura-review -->` overview in place, and mark fixed threads resolved *only* when a subsequent run finishes with `status: complete`.
+
+**Decoupled two-step publishing (`clausura publish`):**
+
+When running `clausura run` directly in a container or separate CI job, you can publish saved artifacts in a follow-up step (or preview locally with `--dry-run`):
+
+```bash
+# Preview inline vs overview classification without making HTTP calls
+clausura publish --sarif clausura-output.sarif --summary clausura-summary.json --dry-run
+
+# Publish to GitHub PR (uses GITHUB_TOKEN, GITHUB_REPOSITORY, and GITHUB_EVENT_PATH automatically)
+clausura publish --sarif clausura-output.sarif --summary clausura-summary.json --review-event comment
+```
 
 This example reviews same-repository PRs with a model secret. Fork and Dependabot
 PRs are skipped because they do not receive that secret; a skipped job is not
@@ -146,14 +195,19 @@ The fork/Dependabot skip policy above still needs a separate review policy.
 
 ## GitLab CI
 
+See [`examples/gitlab-ci-inline-review.yml`](../../examples/gitlab-ci-inline-review.yml)
+for a complete Merge Request pipeline with inline MR Discussions and multi-line
+```` ```suggestion:-N+0 ```` one-click fixes:
+
 ```yaml
 clausura-review:
   image: ghcr.io/liuyanghejerry/clausura:latest
   stage: review
   script:
-    - clausura run --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --summary clausura-summary.json
+    - clausura run --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --summary clausura-summary.json --publish-review
   variables:
     CLAUSURA_API_KEY: $LLM_API_KEY
+    GITLAB_TOKEN: $CL_MR_REVIEW_TOKEN   # Project/Group Access Token with `api` scope (required for --publish-review)
     GIT_DEPTH: "0"
     CLAUSURA_MODEL: "gpt-5.4-mini"
   artifacts:
@@ -326,6 +380,21 @@ appropriate jobs in branch protection.
 Checkpoints are stored in `~/.clausura/checkpoints.db` (user home directory). In ephemeral CI containers without a persistent home volume, checkpoints do not survive between runs — `--resume` will have nothing to restore from.
 
 For persistent checkpointing in CI, mount a volume at `$HOME/.clausura/`.
+
+## Local Pre-Commit & Pre-Push Checks (`clausura check`)
+
+Run the exact same `.clausura.yaml` rules locally before opening or updating a PR
+(see [`examples/local-pre-commit-hook.sh`](../../examples/local-pre-commit-hook.sh)):
+
+```bash
+# Review staged changes in a pre-commit hook (exits 0 immediately if nothing is staged)
+clausura check --staged
+
+# Review all committed branch changes against origin/main before git push
+clausura check --base origin/main
+```
+
+`clausura check` suppresses JSON tracing logs by default (`-v` enables live progress), avoids writing `clausura-output.sarif` into your working tree unless `--output` is passed, and prints `- / +` suggested-fix diff previews in the terminal.
 
 ## Best Practices
 
