@@ -1,7 +1,111 @@
-use crate::types::{CheckpointError, Message, SnapshotMeta};
+use crate::types::{CheckpointError, Message, Role, SnapshotMeta, ToolCall};
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
+
+/// Schema version for MessagePack-encoded `checkpoints.state` blobs.
+/// - Version 1 (<= v2.1): positional MessagePack arrays (`rmp_serde::to_vec`)
+///   over the 5-field `Message` layout without `reasoning_details`.
+/// - Version 2 (>= v2.2): named MessagePack maps (`rmp_serde::to_vec_named`)
+///   preserving optional middle fields, `reasoning_details`, and `extra_content`.
+pub const CURRENT_CHECKPOINT_VERSION: i32 = 2;
+
+#[derive(Serialize, Deserialize, Debug)]
+struct LegacyToolCallV1 {
+    id: String,
+    name: String,
+    arguments: serde_json::Value,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct LegacyMessageV1 {
+    role: Role,
+    content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<LegacyToolCallV1>>,
+}
+
+fn validate_tool_history(messages: &[Message]) -> Result<(), String> {
+    let mut i = 0;
+    while i < messages.len() {
+        let msg = &messages[i];
+        match msg.role {
+            Role::Assistant => {
+                if msg.tool_call_id.is_some() {
+                    return Err("assistant message carries unexpected tool_call_id".into());
+                }
+                if let Some(calls) = &msg.tool_calls {
+                    for (offset, tc) in calls.iter().enumerate() {
+                        let Some(tool_msg) = messages.get(i + 1 + offset) else {
+                            return Err(format!(
+                                "assistant tool_call '{}' missing tool result in checkpoint",
+                                tc.id
+                            ));
+                        };
+                        if tool_msg.role != Role::Tool
+                            || tool_msg.tool_call_id.as_deref() != Some(tc.id.as_str())
+                        {
+                            return Err(format!(
+                                "assistant tool_call '{}' mismatched tool result in checkpoint",
+                                tc.id
+                            ));
+                        }
+                    }
+                    i += 1 + calls.len();
+                    continue;
+                }
+            }
+            Role::Tool => {
+                return Err("orphan tool result without preceding assistant tool_calls".into());
+            }
+            _ => {
+                if msg.tool_call_id.is_some() || msg.tool_calls.is_some() {
+                    return Err("non-tool/assistant message carries tool fields".into());
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn decode_checkpoint_messages(state_blob: &[u8], version: i32) -> Result<Vec<Message>, String> {
+    if version >= CURRENT_CHECKPOINT_VERSION {
+        return rmp_serde::from_slice::<Vec<Message>>(state_blob)
+            .map_err(|e| format!("Deserialize v{version} failed: {e}"));
+    }
+
+    let legacy: Vec<LegacyMessageV1> = rmp_serde::from_slice(state_blob)
+        .map_err(|e| format!("Deserialize legacy v{version} failed: {e}"))?;
+    let upgraded: Vec<Message> = legacy
+        .into_iter()
+        .map(|m| Message {
+            role: m.role,
+            content: m.content,
+            reasoning_content: m.reasoning_content,
+            reasoning_details: None,
+            tool_call_id: m.tool_call_id,
+            tool_calls: m.tool_calls.map(|calls| {
+                calls
+                    .into_iter()
+                    .map(|tc| ToolCall {
+                        id: tc.id,
+                        name: tc.name,
+                        arguments: tc.arguments,
+                        extra_content: None,
+                    })
+                    .collect()
+            }),
+        })
+        .collect();
+    validate_tool_history(&upgraded)?;
+    Ok(upgraded)
+}
 
 /// SQLite-backed checkpoint store for agent state persistence.
 pub struct CheckpointStore {
@@ -65,17 +169,18 @@ impl CheckpointStore {
         truncated: bool,
     ) -> Result<uuid::Uuid, CheckpointError> {
         let checkpoint_id = uuid::Uuid::new_v4();
-        let state = rmp_serde::to_vec(messages)
+        let state = rmp_serde::to_vec_named(messages)
             .map_err(|e| CheckpointError::SerializationError(e.to_string()))?;
 
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO checkpoints (thread_id, checkpoint_id, state, version, truncated)
-                 VALUES (?1, ?2, ?3, 1, ?4)",
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 thread_id,
                 checkpoint_id.to_string(),
                 state,
+                CURRENT_CHECKPOINT_VERSION,
                 truncated as i32
             ],
         )
@@ -107,9 +212,8 @@ impl CheckpointStore {
             let version: i32 = row.get(3)?;
             let checkpoint_id = uuid::Uuid::parse_str(&id_str)
                 .map_err(|_| rusqlite::Error::InvalidParameterName("Invalid UUID".into()))?;
-            let messages: Vec<Message> = rmp_serde::from_slice(&state_blob).map_err(|e| {
-                rusqlite::Error::InvalidParameterName(format!("Deserialize failed: {}", e))
-            })?;
+            let messages = decode_checkpoint_messages(&state_blob, version)
+                .map_err(rusqlite::Error::InvalidParameterName)?;
             Ok((checkpoint_id, messages, truncated != 0, version as u32))
         });
 
@@ -139,9 +243,8 @@ impl CheckpointStore {
             let state_blob: Vec<u8> = row.get(0)?;
             let truncated: i32 = row.get(1)?;
             let version: i32 = row.get(2)?;
-            let messages: Vec<Message> = rmp_serde::from_slice(&state_blob).map_err(|e| {
-                rusqlite::Error::InvalidParameterName(format!("Deserialize failed: {}", e))
-            })?;
+            let messages = decode_checkpoint_messages(&state_blob, version)
+                .map_err(rusqlite::Error::InvalidParameterName)?;
             Ok((messages, truncated != 0, version as u32))
         });
 
@@ -304,7 +407,7 @@ mod tests {
         let loaded = store.load("test-thread").unwrap();
         assert!(loaded.is_some());
         let (loaded_cid, loaded_msgs, truncated, version) = loaded.unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, CURRENT_CHECKPOINT_VERSION as u32);
         assert_eq!(cid, loaded_cid);
         assert_eq!(msgs, loaded_msgs);
         assert!(!truncated);
@@ -325,7 +428,7 @@ mod tests {
         let loaded = store.load_at("test", &cid).unwrap();
         assert!(loaded.is_some());
         let (loaded_msgs, _, version) = loaded.unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, CURRENT_CHECKPOINT_VERSION as u32);
         assert_eq!(msgs, loaded_msgs);
     }
 
@@ -422,8 +525,123 @@ mod tests {
         let (store, _tmp) = create_test_store();
         let cid = store.save("ver-test", &make_messages(), false).unwrap();
         let loaded = store.load("ver-test").unwrap().unwrap();
-        assert_eq!(loaded.3, 1); // version field
+        assert_eq!(loaded.3, CURRENT_CHECKPOINT_VERSION as u32); // version field
         let loaded_at = store.load_at("ver-test", &cid).unwrap().unwrap();
-        assert_eq!(loaded_at.2, 1); // version field from load_at
+        assert_eq!(loaded_at.2, CURRENT_CHECKPOINT_VERSION as u32); // version field from load_at
+    }
+
+    #[test]
+    fn test_save_and_load_preserves_reasoning_details_and_tool_call_extra_content() {
+        let (store, _tmp) = create_test_store();
+        let mut assistant = Message::new(Role::Assistant, "Inspecting src/db.rs");
+        assistant.reasoning_content = Some("Need to inspect parameterized query".into());
+        assistant.reasoning_details = Some(serde_json::json!([
+            {
+                "type": "reasoning.encrypted",
+                "data": "sig_base64_payload",
+                "format": "google-gemini-v1",
+                "index": 0
+            }
+        ]));
+        assistant.tool_calls = Some(vec![crate::types::ToolCall {
+            id: "call_gem_1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "src/db.rs", "limit": 50}),
+            extra_content: Some(serde_json::json!({
+                "google": { "thought_signature": "gem_thought_sig_123" }
+            })),
+        }]);
+        let msgs = vec![
+            Message::new(Role::System, "You are a code reviewer."),
+            assistant,
+            Message::with_tool_call(Role::Tool, "1: fn query() {}", "call_gem_1".into()),
+        ];
+
+        store.save("reasoning-thread", &msgs, false).unwrap();
+        let (_, loaded_msgs, truncated, _) = store.load("reasoning-thread").unwrap().unwrap();
+        assert!(!truncated);
+        assert_eq!(loaded_msgs, msgs);
+    }
+
+    #[test]
+    fn test_legacy_positional_msgpack_checkpoint_still_loads() {
+        let (store, _tmp) = create_test_store();
+        let legacy_msgs = vec![
+            LegacyMessageV1 {
+                role: Role::System,
+                content: "You are a code reviewer.".into(),
+                reasoning_content: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            LegacyMessageV1 {
+                role: Role::User,
+                content: "Review this code.".into(),
+                reasoning_content: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        ];
+        let legacy_blob = rmp_serde::to_vec(&legacy_msgs).unwrap();
+        let cid = uuid::Uuid::new_v4();
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO checkpoints (thread_id, checkpoint_id, state, version, truncated)
+                 VALUES (?1, ?2, ?3, 1, 0)",
+                params!["legacy-plain", cid.to_string(), legacy_blob],
+            )
+            .unwrap();
+
+        let (_, loaded, _, version) = store.load("legacy-plain").unwrap().unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].content, "Review this code.");
+    }
+
+    #[test]
+    fn test_legacy_v1_positional_tool_turn_fails_cleanly_for_event_log_fallback() {
+        let (store, _tmp) = create_test_store();
+        // In v2.1, `rmp_serde::to_vec` skipped `None` fields positionally, so a
+        // reasoning + tool_calls turn plus a tool result encoded 4- and 3-tuples.
+        // Loading must NOT misplace `tool_calls` into `reasoning_details` or
+        // return corrupted tool messages with `tool_call_id == None`.
+        let legacy_msgs = vec![
+            LegacyMessageV1 {
+                role: Role::Assistant,
+                content: "Reading file".into(),
+                reasoning_content: Some("thought".into()),
+                tool_call_id: None,
+                tool_calls: Some(vec![LegacyToolCallV1 {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                }]),
+            },
+            LegacyMessageV1 {
+                role: Role::Tool,
+                content: "fn a() {}".into(),
+                reasoning_content: None,
+                tool_call_id: Some("call_1".into()),
+                tool_calls: None,
+            },
+        ];
+        let legacy_blob = rmp_serde::to_vec(&legacy_msgs).unwrap();
+        let cid = uuid::Uuid::new_v4();
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO checkpoints (thread_id, checkpoint_id, state, version, truncated)
+                 VALUES (?1, ?2, ?3, 1, 0)",
+                params!["legacy-tool", cid.to_string(), legacy_blob],
+            )
+            .unwrap();
+
+        assert!(
+            store.load("legacy-tool").is_err(),
+            "corrupted legacy positional tool history must return Err so executor falls back to JSON event log"
+        );
     }
 }

@@ -24,9 +24,9 @@ vendor:
 
 The shorthand maps to built-in presets. The object form gives you full control.
 The public Chat Completions presets include `openai`, `deepseek`, `groq`,
-`openrouter`, `google`, `mistral`, `moonshotai`, `xai` and `zai`.
-Use `anthropic` for the native Messages API.
-Run `clausura pricing --vendor openrouter` to see exact priced model IDs.
+`openrouter`, `google` (or alias `gemini`), `mistral`, `moonshotai`, `xai` and `zai`.
+Use `anthropic` (or alias `claude`) for the native Messages API.
+Run `clausura pricing --vendor openrouter` or `clausura pricing --vendor gemini` to see exact priced model IDs.
 Some IDs remain listed after deprecation, so check provider availability.
 
 ## Provider Presets
@@ -184,6 +184,48 @@ To benchmark several of these on the same seeded scenarios, use the model
 matrix: `clausura eval --models eval/models.yaml --variant default` (see
 [`eval/`](../../eval/)).
 
+### 7. Google Gemini (`google` / `gemini`)
+
+```yaml
+task:
+  model: gemini-3.8-flash
+  vendor: gemini   # alias for `vendor: google`
+```
+
+Uses Google's official OpenAI-compatible Chat Completions endpoint at
+`https://generativelanguage.googleapis.com/v1beta/openai` with
+`Authorization: Bearer` authentication, bundled offline Models.dev pricing
+(`clausura pricing --vendor gemini`), strict `json_schema` structured outputs,
+and full round-trip preservation of Gemini `extra_content.google.thought_signature`
+across multi-turn tool calls.
+
+To read an existing `GEMINI_API_KEY` environment variable directly:
+
+```yaml
+vendor:
+  type: openai_compatible
+  base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+  api_key_env: "GEMINI_API_KEY"
+```
+
+See [`examples/gemini-verified-review.yaml`](../../examples/gemini-verified-review.yaml)
+for a complete configuration combining Gemini, `max_cost_usd`, and
+`verify.provider: llm`.
+
+## Multi-Turn Reasoning & Structured JSON Output
+
+Clausura preserves provider-native reasoning state and enforces native
+structured JSON schemas automatically — no extra YAML flags required:
+
+1. **Multi-turn reasoning fidelity**:
+   - **DeepSeek (`deepseek`)**: echoes `reasoning_content` across tool-calling turns.
+   - **OpenRouter (`openrouter`)**: echoes structured `reasoning_details` blocks (including encrypted Gemini/Anthropic thought signatures).
+   - **Google Gemini (`google` / `gemini`)**: echoes per-tool-call `extra_content` (`google.thought_signature`) required by Gemini 2.5 / 3.x thinking models.
+   - **Anthropic (`anthropic` / `claude`)**: echoes `thinking` (with `signature`) and `redacted_thinking` content blocks in assistant tool-use turns, and persists them across `--resume` SQLite MessagePack checkpoints.
+2. **Native structured JSON output (`response_format`)**:
+   - On final-iteration synthesis turns, corrective JSON recovery turns, and `verify.provider: llm` judge calls, OpenAI-compatible providers automatically attach strict `{"type": "json_schema"}` (OpenAI, Gemini, non-DeepSeek OpenRouter models, xAI, Mistral) or `{"type": "json_object"}` (DeepSeek models — both direct and via OpenRouter — and local Ollama).
+   - If a custom proxy or upstream model rejects `response_format` with a non-overflow HTTP 400/422 validation error, Clausura transparently retries once without `response_format`.
+
 ## Custom Providers
 
 Any endpoint that speaks the OpenAI chat completions API format can be used:
@@ -277,7 +319,7 @@ Two separate limits control token usage:
 | `token_budget` | Context window limit — drives message truncation | 32,000 |
 | `max_total_tokens` | Cumulative spend cap across all LLM calls in a run | None (no cap) |
 
-`token_budget` keeps the conversation from exceeding the model's context window. Older messages are truncated and archived. `max_total_tokens` stops the run entirely when cumulative billed tokens reach the cap — useful for cost control.
+`token_budget` keeps the conversation from exceeding the model's context window. Clausura monotonically calibrates its token estimator (`>= 1.0`) whenever the provider's reported `usage.input_tokens` exceeds the raw heuristic estimate (preventing dense source code and JSON payloads from under-counting, while cached-token splits never lower the multiplier), protects provenance-verified `read_skill` instructions from pass-1 tool pruning, and trims oversized single-turn tool batches proportionally before falling back to message archiving. `max_total_tokens` stops the run entirely when cumulative billed tokens reach the cap — useful for cost control.
 
 ```yaml
 task:

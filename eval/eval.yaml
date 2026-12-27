@@ -216,3 +216,38 @@ scenarios:
             sharding:
               blast_radius:
                 enabled: false
+
+  - name: clean-sanitized-pr
+    description: >
+      A clean, properly sanitized Rust service PR containing safe lookalikes
+      that naive reviewers often misclassify: parameterized SQL with a closed
+      compile-time enum ORDER BY whitelist, env-loaded secrets that explicitly
+      reject a documented placeholder constant, full HTML entity escaping, and
+      Result-based error handling without panicking unwraps. Zero findings must
+      be reported (100% clean-rule score, 0 false positives, exit code 0);
+      compares raw reviewing against pre-gating LLM-as-a-Judge verification.
+    workspace: scenarios/clean-sanitized-pr/workspace
+    config: .clausura.yaml
+    ground_truth:
+      - rule_id: sql-injection
+        min_findings: 0
+        max_findings: 0
+      - rule_id: hardcoded-secret
+        min_findings: 0
+        max_findings: 0
+      - rule_id: xss
+        min_findings: 0
+        max_findings: 0
+      - rule_id: panic-unwrap
+        min_findings: 0
+        max_findings: 0
+    runs: 3
+    variants:
+      - name: default
+      - name: verified-llm
+        config_overrides:
+          task:
+            verify:
+              enabled: true
+              provider: llm
+              threshold: 0.6

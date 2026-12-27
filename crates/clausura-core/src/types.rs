@@ -22,6 +22,11 @@ pub struct Message {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// Opaque provider-specific reasoning blocks (e.g. OpenRouter `reasoning_details`
+    /// or Anthropic `thinking` / `redacted_thinking` blocks) echoed back verbatim
+    /// across multi-turn tool loops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_details: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +39,7 @@ impl Message {
             role,
             content: content.into(),
             reasoning_content: None,
+            reasoning_details: None,
             tool_call_id: None,
             tool_calls: None,
         }
@@ -44,6 +50,7 @@ impl Message {
             role,
             content: content.into(),
             reasoning_content: None,
+            reasoning_details: None,
             tool_call_id: Some(tool_call_id),
             tool_calls: None,
         }
@@ -68,6 +75,26 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
+    /// Optional provider-specific metadata on a tool call (e.g. Google Gemini
+    /// OpenAI-compatible `extra_content.google.thought_signature`) echoed back
+    /// verbatim on subsequent turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
+}
+
+impl ToolCall {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: serde_json::Value,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+            extra_content: None,
+        }
+    }
 }
 
 /// Result of executing a tool
@@ -362,17 +389,23 @@ impl VendorConfig {
             "openai" | "openai_compatible" => VendorConfig::openai(),
             "ollama" => VendorConfig::ollama(),
             "anthropic" | "claude" | "anthropic_compatible" => VendorConfig::anthropic(),
-            other => VendorConfig {
-                vendor_type: VendorType::OpenAiCompatible,
-                base_url: Some(
-                    OPENAI_ENDPOINTS
-                        .iter()
-                        .find(|(id, _)| *id == other)
-                        .map(|(_, url)| (*url).to_owned())
-                        .unwrap_or_else(|| format!("https://api.{}.com/v1", other)),
-                ),
-                ..Default::default()
-            },
+            other => {
+                let canonical = match other {
+                    "gemini" => "google",
+                    s => s,
+                };
+                VendorConfig {
+                    vendor_type: VendorType::OpenAiCompatible,
+                    base_url: Some(
+                        OPENAI_ENDPOINTS
+                            .iter()
+                            .find(|(id, _)| *id == canonical)
+                            .map(|(_, url)| (*url).to_owned())
+                            .unwrap_or_else(|| format!("https://api.{}.com/v1", canonical)),
+                    ),
+                    ..Default::default()
+                }
+            }
         }
     }
 
@@ -1201,12 +1234,24 @@ mod tests {
             role: Role::User,
             content: "Hello".to_string(),
             reasoning_content: None,
+            reasoning_details: None,
             tool_call_id: None,
             tool_calls: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let deserialized: Message = serde_json::from_str(&json).unwrap();
         assert_eq!(msg, deserialized);
+    }
+
+    #[test]
+    fn test_vendor_from_name_gemini_aliases_google_endpoint() {
+        let gemini = VendorConfig::from_name("gemini");
+        let google = VendorConfig::from_name("google");
+        assert_eq!(gemini, google);
+        assert_eq!(
+            gemini.effective_base_url(),
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
     }
 
     #[test]

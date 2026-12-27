@@ -90,6 +90,7 @@ Any LLM that exposes an OpenAI-compatible `/chat/completions` endpoint:
 | Shorthand | Base URL | Auth Header |
 |-----------|----------|-------------|
 | `openai` | `https://api.openai.com/v1` | `Authorization: Bearer` |
+| `google` / `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `Authorization: Bearer` |
 | `deepseek` | `https://api.deepseek.com/v1` | `Authorization: Bearer` |
 | `groq` | `https://api.groq.com/openai/v1` | `Authorization: Bearer` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `Authorization: Bearer` |
@@ -741,7 +742,7 @@ The system prompt is built from `prompt_template` plus available tool definition
 
 ### Context truncation, archiving, and auto-compact
 
-When the conversation exceeds the configured `token_budget`, Clausura automatically truncates older messages to stay within limits. Dropped messages are not silently discarded — they are archived to `.clausura/archives/context-dump-{task_id}-{seq}.log` inside the workspace as JSON lines. A hint message is injected into the conversation telling the LLM where to find the archived context, so it can retrieve earlier findings via the `read_file` tool if needed.
+Clausura monotonically calibrates its token estimator (`>= 1.0`) whenever a provider's reported `usage.input_tokens` exceeds the raw heuristic estimate, reducing under-counting on dense source code or JSON diffs (cached-token splits never lower the multiplier below `1.0`). When the conversation approaches `token_budget`, Clausura first prunes older non-skill tool outputs in place (preserving provenance-verified `read_skill` instructions), proportionally trims oversized single-batch tool outputs with head/tail previews and spill locators so a single large turn cannot wipe conversation state, clears invalidated prefix-bound thinking blocks on retained turns, and finally archives older messages to `.clausura/archives/context-dump-{task_id}-{seq}.log` as JSON lines with a bounded `offset`/`limit` hint.
 
 With `auto_compact: true`, the dropped messages are instead **summarized with a single LLM call** and the summary is injected at the truncation boundary, so the agent keeps its memory of earlier findings, files examined, and decisions across truncation. The full transcript is still archived. Auto-compact never changes the run's pass/fail semantics:
 
@@ -774,9 +775,9 @@ A PR with a multi-thousand-line diff cannot be reviewed by one agent run — the
 
 Exit semantics keep security findings and audit infrastructure failures separate: gate violations exit 1; a shard that never completes exits 2 with `status: incomplete` / `reason: shard_incomplete` in the always-written summary JSON (`<output>.summary.json`, per-shard status table included). A gate violation never hides incomplete status, and strict `on_shard_incomplete: fail` returns exit 2 even when partial findings also violate a gate. See [`docs/guide/sharding.md`](docs/guide/sharding.md) and [`examples/sharded-security-audit.yaml`](examples/sharded-security-audit.yaml).
 
-### Findings schema retries
+### Findings schema retries & native structured JSON output
 
-A Stop response whose findings JSON fails to parse no longer fails the run immediately. Clausura sends the parse error plus the expected schema back to the model as a corrective prompt and gives it up to **2 retries**. A persistently malformed final answer marks the run incomplete (`incomplete_reason=malformed_json`): ledger-persisted findings from earlier iterations are kept, the raw answer is recorded as `findings_parse_failed` events (error class `json_parse` / `schema` / `empty` plus a 2 KB preview) in the run event log, and the exit code follows `on_incomplete` (default: fail closed, exit 2).
+On final-iteration wrap-up turns, corrective JSON recovery turns, and `verify.provider: llm` judge calls, OpenAI-compatible providers automatically attach native `response_format` constraints (`json_schema` with `strict: true` on OpenAI, Google Gemini, non-DeepSeek OpenRouter models, xAI, and Mistral; `json_object` on DeepSeek models — both direct and via OpenRouter — and local Ollama), falling back transparently if an endpoint rejects `response_format` with an HTTP 400/422 format validation error. If a Stop response still fails to parse, Clausura sends the parse error plus expected schema back to the model for up to **2 retries**. A persistently malformed final answer marks the run incomplete (`incomplete_reason=malformed_json`): ledger-persisted findings from earlier iterations are kept, the raw answer is recorded as `findings_parse_failed` events (error class `json_parse` / `schema` / `empty` plus a 2 KB preview) in the run event log, and the exit code follows `on_incomplete` (default: fail closed, exit 2).
 
 ### Deterministic rule engine
 
@@ -791,7 +792,7 @@ No LLM calls, no heuristics. Just deterministic logic your pipeline can trust.
 
 ### LLM provider abstraction
 
-Three vendor categories: OpenAI-compatible (works with OpenAI, DeepSeek, Groq, Ollama, vLLM, Mistral), Anthropic-compatible (native Claude Messages API), and Custom (configurable enterprise endpoints). Factory function `create_provider()` dispatches on vendor type.
+Three vendor categories: OpenAI-compatible (works with OpenAI, Google Gemini via `google`/`gemini`, DeepSeek, OpenRouter, Groq, Ollama, vLLM, Mistral; see [`examples/gemini-verified-review.yaml`](examples/gemini-verified-review.yaml)), Anthropic-compatible (native Claude Messages API), and Custom (configurable enterprise endpoints). Factory function `create_provider()` dispatches on vendor type, and multi-turn tool loops preserve provider-native reasoning metadata (`reasoning_content`, OpenRouter `reasoning_details`, Gemini `extra_content.google.thought_signature`, and Anthropic `thinking` / `redacted_thinking` blocks).
 
 Each LLM request has its own per-request timeout (default 120s), independent of the task's overall wall-clock `timeout_secs`. Failed requests are retried with exponential backoff (up to 3 retries by default) on HTTP 429, 5xx, and network errors — the `Retry-After` response header is honored when present. Other 4xx responses (e.g. 401, 400) fail immediately without retrying.
 

@@ -25,7 +25,7 @@ task:
 
   # ── LLM Provider ──────────────────────────────────
   model: gpt-5.4-mini                      # Required (or set CLAUSURA_MODEL).
-  vendor: openai                     # Shorthand: openai, anthropic, deepseek, groq, ollama.
+  vendor: openai                     # Shorthand: openai, anthropic, google/gemini, deepseek, openrouter, groq, ollama.
   # Or full config:
   vendor:
     type: openai_compatible          # openai_compatible | anthropic_compatible | custom
@@ -150,8 +150,10 @@ Short form:
 
 ```yaml
 vendor: openai      # Maps to built-in preset
-vendor: anthropic
+vendor: anthropic   # (or `claude`)
+vendor: gemini      # (or `google`)
 vendor: deepseek
+vendor: openrouter
 vendor: groq
 vendor: ollama
 ```
@@ -216,7 +218,7 @@ task:
 
 ### `task.token_budget`
 
-**Default: 32000.** The context-window budget. When the conversation (system prompt + message history) approaches this size, Clausura truncates older messages to make room. Truncated messages are archived to `.clausura/archives/` inside the workspace. A hint is injected into the conversation telling the agent where to find the archive.
+**Default: 32000.** The context-window budget. Clausura monotonically calibrates its token estimator (`>= 1.0`) whenever the provider's reported `usage.input_tokens` exceeds the uncalibrated heuristic estimate, so dense code or JSON prompts do not silently under-count (cached-token splits never reduce the multiplier below `1.0`). When the conversation approaches `token_budget`, older non-skill tool outputs are pruned in place first (keeping provenance-verified `read_skill` instructions intact), oversized single-turn tool batches are proportionally trimmed with head/tail previews and spill locators, and only when needed are older messages archived to `.clausura/archives/` with a bounded-read hint.
 
 This is separate from `max_total_tokens`:
 
@@ -255,7 +257,9 @@ from the repository root.
 ```bash
 clausura pricing
 clausura pricing --vendor openai
+clausura pricing --vendor gemini
 clausura run --config examples/usd-budget.yaml --dry-run
+clausura run --config examples/gemini-verified-review.yaml --dry-run
 ```
 
 #### How rates are selected

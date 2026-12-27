@@ -28,6 +28,9 @@ pub struct ExecutionOptions {
     /// Pin `git_diff` to staged index changes (`git diff --cached`), bypassing
     /// committed-range sharding.
     pub staged_only: bool,
+    /// Populate `ExecutionReport::cost_usd` with per-request offline USD cost
+    /// estimates even when no `max_cost_usd` cap is configured (used by `eval`).
+    pub estimate_uncapped_cost: bool,
 }
 
 /// The task deadline may interrupt any await in the executor. Keep the
@@ -80,7 +83,12 @@ pub async fn execute_task_with_options(
             shards.in_flight.shutdown().await;
         }
         report.token_usage = progress.usage.snapshot();
-        report.cost_usd = progress.budget.as_ref().map(Budget::spent);
+        report.cost_usd = progress.budget.as_ref().map(Budget::spent).or_else(|| {
+            options
+                .estimate_uncapped_cost
+                .then(|| progress.usage.estimate_cost(&config.task))
+                .flatten()
+        });
         write_error_outputs(config, &report, progress.shards, options.skip_sarif_output);
     }
     if let Some(md_path) = &config.markdown {
@@ -1328,7 +1336,8 @@ async fn execute_sharded_task_with_plan(
         all_findings,
         Some(&workspace),
         Some(provider),
-        budget.map(|b| (run_usage, b)),
+        Some(run_usage),
+        budget,
         false,
     )
     .await;
@@ -1411,7 +1420,12 @@ async fn execute_sharded_task_with_plan(
         task_id,
         exit_code,
         findings: all_findings,
-        cost_usd: budget.map(Budget::spent),
+        cost_usd: budget.map(Budget::spent).or_else(|| {
+            options
+                .estimate_uncapped_cost
+                .then(|| run_usage.estimate_cost(&config.task))
+                .flatten()
+        }),
         token_usage: total_usage,
         duration_ms: start.elapsed().as_millis() as u64,
         snapshot_id: None,
@@ -1765,7 +1779,8 @@ async fn execute_single_task(
         agent_result.findings,
         Some(&config.workspace),
         Some(provider),
-        budget.map(|b| (run_usage, b)),
+        Some(run_usage),
+        budget,
         options.staged_only,
     )
     .await;
@@ -1861,7 +1876,12 @@ async fn execute_single_task(
         task_id,
         exit_code,
         findings: all_findings,
-        cost_usd: budget.map(Budget::spent),
+        cost_usd: budget.map(Budget::spent).or_else(|| {
+            options
+                .estimate_uncapped_cost
+                .then(|| run_usage.estimate_cost(&config.task))
+                .flatten()
+        }),
         token_usage: total_usage,
         duration_ms: agent_result.duration_ms,
         snapshot_id,
