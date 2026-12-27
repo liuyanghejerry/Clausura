@@ -524,7 +524,11 @@ pub fn summarize_variant(runs: &[RunMetrics]) -> VariantSummary {
     let loc_total: u32 = runs.iter().map(|m| m.location_total).sum();
     s.location_matched = loc_matched;
     s.location_total = loc_total;
-    s.location_recall = (loc_total > 0).then(|| loc_matched as f64 / loc_total as f64);
+    s.location_recall = if loc_total > 0 {
+        Some(loc_matched as f64 / loc_total as f64)
+    } else {
+        None
+    };
     let mut unexpected: Vec<String> = runs
         .iter()
         .flat_map(|m| m.unexpected_rule_ids.clone())
@@ -833,7 +837,11 @@ impl MatrixModelReport {
                 fp_runs += v.runs;
             }
         }
-        (fp_runs > 0).then(|| weighted_sum / fp_runs as f64)
+        if fp_runs > 0 {
+            Some(weighted_sum / fp_runs as f64)
+        } else {
+            None
+        }
     }
 
     fn mean_suggestions(&self) -> f64 {
@@ -864,7 +872,11 @@ impl MatrixModelReport {
                 priced_runs += v.runs;
             }
         }
-        (priced_runs > 0).then(|| weighted_sum / priced_runs as f64)
+        if priced_runs > 0 {
+            Some(weighted_sum / priced_runs as f64)
+        } else {
+            None
+        }
     }
 
     /// Recall for one scenario across its variants (micro, pooled).
