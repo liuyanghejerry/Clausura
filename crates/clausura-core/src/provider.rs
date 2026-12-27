@@ -38,6 +38,27 @@ pub trait Provider: Send + Sync {
         self.chat_with_tools(messages, &[]).await
     }
 
+    /// Send a chat completion requesting structured JSON output matching
+    /// `schema` while forbidding tool invocations on this turn.
+    ///
+    /// Providers supporting native `response_format` (`json_schema` or
+    /// `json_object`) attach the constraint and fall back transparently if an
+    /// endpoint/model rejects `response_format` with a non-overflow HTTP 400.
+    async fn chat_structured_json(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        schema_name: &str,
+        schema: &serde_json::Value,
+    ) -> Result<ChatResponse, ProviderError> {
+        let _ = (schema_name, schema);
+        if tools.is_empty() {
+            self.chat(messages).await
+        } else {
+            self.chat_without_tool_calls(messages, tools).await
+        }
+    }
+
     /// Count tokens in text using the provider-specific tokenizer.
     fn count_tokens(&self, text: &str) -> u64;
 
@@ -48,31 +69,75 @@ pub trait Provider: Send + Sync {
     fn vendor(&self) -> &str;
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedCallUsage {
+    pub(crate) endpoint: Option<&'static str>,
+    pub(crate) has_vendor_override: bool,
+    pub(crate) model: String,
+    pub(crate) usage: Usage,
+}
+
+#[derive(Default)]
+struct UsageState {
+    total: Usage,
+    calls: Vec<RecordedCallUsage>,
+    unattributed: Usage,
+}
+
 /// Keep acknowledged usage outside the lifetime of a cancellable review.
 #[derive(Clone, Default)]
-pub(crate) struct UsageCounter(Arc<Mutex<Usage>>);
+pub(crate) struct UsageCounter(Arc<Mutex<UsageState>>);
 
 impl UsageCounter {
     pub(crate) fn add(&self, usage: &Usage) {
-        self.0.lock().unwrap().accumulate(usage);
+        let mut state = self.0.lock().unwrap();
+        state.total.accumulate(usage);
+        state.unattributed.accumulate(usage);
+    }
+
+    fn record_call(&self, vendor: Option<&VendorConfig>, model: &str, usage: &Usage) {
+        let mut state = self.0.lock().unwrap();
+        state.total.accumulate(usage);
+        state.calls.push(RecordedCallUsage {
+            endpoint: vendor.and_then(crate::pricing::endpoint),
+            has_vendor_override: vendor.is_some(),
+            model: model.to_string(),
+            usage: usage.clone(),
+        });
     }
 
     pub(crate) fn snapshot(&self) -> Usage {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().total.clone()
+    }
+
+    pub(crate) fn estimate_cost(&self, task: &crate::types::TaskContract) -> Option<f64> {
+        let state = self.0.lock().unwrap();
+        crate::pricing::estimate_recorded_calls_cost(task, &state.calls, &state.unattributed)
     }
 
     pub(crate) fn track(&self, inner: Arc<dyn Provider>) -> Arc<dyn Provider> {
-        self.track_cost(inner, None)
+        self.track_vendor_cost(inner, None, None)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn track_cost(
         &self,
         inner: Arc<dyn Provider>,
         budget: Option<&Budget>,
     ) -> Arc<dyn Provider> {
+        self.track_vendor_cost(inner, None, budget)
+    }
+
+    pub(crate) fn track_vendor_cost(
+        &self,
+        inner: Arc<dyn Provider>,
+        vendor: Option<&VendorConfig>,
+        budget: Option<&Budget>,
+    ) -> Arc<dyn Provider> {
         Arc::new(MeteredProvider {
             inner,
             counter: Some(self.clone()),
+            vendor: vendor.cloned(),
             budget: budget.cloned(),
         })
     }
@@ -81,6 +146,7 @@ impl UsageCounter {
 pub(crate) struct MeteredProvider<P> {
     inner: P,
     counter: Option<UsageCounter>,
+    vendor: Option<VendorConfig>,
     budget: Option<Budget>,
 }
 
@@ -89,6 +155,7 @@ impl<P> MeteredProvider<P> {
         Self {
             inner,
             budget: Some(budget),
+            vendor: None,
             counter: None,
         }
     }
@@ -113,7 +180,7 @@ where
             None => request.await?,
         };
         if let Some(counter) = &self.counter {
-            counter.add(&response.usage);
+            counter.record_call(self.vendor.as_ref(), self.inner.model(), &response.usage);
         }
         Ok(response)
     }
@@ -146,6 +213,22 @@ where
             messages,
             tools,
             self.inner.chat_without_tool_calls(messages, tools),
+        )
+        .await
+    }
+
+    async fn chat_structured_json(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        schema_name: &str,
+        schema: &serde_json::Value,
+    ) -> Result<ChatResponse, ProviderError> {
+        self.record(
+            messages,
+            tools,
+            self.inner
+                .chat_structured_json(messages, tools, schema_name, schema),
         )
         .await
     }
@@ -452,6 +535,75 @@ impl Default for OpenAIProviderConfig {
     }
 }
 
+/// Build the OpenAI-compatible `response_format` payload appropriate for the
+/// target endpoint and model.
+///
+/// DeepSeek (`api.deepseek.com` or `deepseek` models) and local Ollama accept
+/// `{"type": "json_object"}` rather than OpenAI's strict `json_schema`; all
+/// other OpenAI-compatible endpoints (OpenAI, Google Gemini `/v1beta/openai`,
+/// OpenRouter, xAI, Mistral, etc.) receive strict `json_schema` and fall back
+/// automatically on HTTP 400 if an upstream model does not support it.
+pub(crate) fn structured_response_format(
+    base_url: &str,
+    model: &str,
+    schema_name: &str,
+    schema: &serde_json::Value,
+) -> serde_json::Value {
+    let url_lower = base_url.to_lowercase();
+    let model_lower = model.to_lowercase();
+    if url_lower.contains("api.deepseek.com")
+        || model_lower.contains("deepseek")
+        || url_lower.contains("localhost:11434")
+        || url_lower.contains("127.0.0.1:11434")
+    {
+        serde_json::json!({ "type": "json_object" })
+    } else {
+        serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema_name,
+                "strict": true,
+                "schema": schema,
+            }
+        })
+    }
+}
+
+fn should_fallback_from_structured_output(err: &ProviderError) -> bool {
+    let ProviderError::BadRequest(text) = err else {
+        return false;
+    };
+    if is_context_overflow_err(err) {
+        return false;
+    }
+    // Only retry genuine HTTP 400 / 422 request-validation rejections — never
+    // malformed HTTP 200 bodies (`malformed_response`), HTTP 404/413, or
+    // Anthropic thinking-signature errors.
+    if !text.starts_with("HTTP 400") && !text.starts_with("HTTP 422") {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("thinking") && lower.contains("signature") {
+        return false;
+    }
+    // Require explicit evidence that the rejected field/constraint is the
+    // structured-output format, so unrelated 400s (bad temperature, invalid
+    // tool definitions, etc.) do not trigger a redundant retry.
+    let explicit_format_cue = [
+        "response_format",
+        "json_schema",
+        "json_object",
+        "structured_output",
+        "structured output",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue));
+    let schema_constraint_cue = (lower.contains("schema")
+        || lower.contains("additionalproperties"))
+        && (lower.contains("format") || lower.contains("strict") || lower.contains("output"));
+    explicit_format_cue || schema_constraint_cue
+}
+
 /// Serialize messages in OpenAI-compatible format, including tool_call_id and tool_calls.
 pub(crate) fn serialize_messages_openai(messages: &[Message]) -> Vec<serde_json::Value> {
     messages
@@ -464,6 +616,9 @@ pub(crate) fn serialize_messages_openai(messages: &[Message]) -> Vec<serde_json:
                 if let Some(ref reasoning) = m.reasoning_content {
                     obj["reasoning_content"] = serde_json::json!(reasoning);
                 }
+                if let Some(ref details) = m.reasoning_details {
+                    obj["reasoning_details"] = details.clone();
+                }
                 if let Some(ref tc_vec) = m.tool_calls {
                     obj["content"] = if m.content.is_empty() {
                         serde_json::Value::Null
@@ -473,14 +628,18 @@ pub(crate) fn serialize_messages_openai(messages: &[Message]) -> Vec<serde_json:
                     let tool_calls_json: Vec<serde_json::Value> = tc_vec
                         .iter()
                         .map(|tc| {
-                            serde_json::json!({
+                            let mut tc_obj = serde_json::json!({
                                 "id": tc.id,
                                 "type": "function",
                                 "function": {
                                     "name": tc.name,
                                     "arguments": serde_json::to_string(&tc.arguments).unwrap_or_default(),
                                 }
-                            })
+                            });
+                            if let Some(ref extra) = tc.extra_content {
+                                tc_obj["extra_content"] = extra.clone();
+                            }
+                            tc_obj
                         })
                         .collect();
                     obj["tool_calls"] = serde_json::json!(tool_calls_json);
@@ -585,11 +744,25 @@ impl OpenAICompatibleProvider {
         tools: Option<&[ToolDef]>,
         disable_tool_calls: bool,
     ) -> Result<ChatResponse, ProviderError> {
+        self.send_chat_request_with_options(messages, tools, disable_tool_calls, None)
+            .await
+    }
+
+    async fn send_chat_request_with_options(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDef]>,
+        disable_tool_calls: bool,
+        response_format: Option<serde_json::Value>,
+    ) -> Result<ChatResponse, ProviderError> {
         let url = format!(
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
         );
-        let body = self.build_request_body_with_choice(messages, tools, disable_tool_calls);
+        let mut body = self.build_request_body_with_choice(messages, tools, disable_tool_calls);
+        if let Some(rf) = response_format {
+            body["response_format"] = rf;
+        }
         let auth = format!("Bearer {}", self.config.api_key);
         let data = send_json_with_retry(
             &self.client,
@@ -648,6 +821,10 @@ impl OpenAICompatibleProvider {
                                     .as_str()
                                     .and_then(|s| serde_json::from_str(s).ok())
                                     .unwrap_or(serde_json::Value::Null),
+                                extra_content: t
+                                    .get("extra_content")
+                                    .filter(|v| !v.is_null())
+                                    .cloned(),
                             })
                         })
                         .collect::<Vec<_>>()
@@ -658,10 +835,24 @@ impl OpenAICompatibleProvider {
         let usage = response_usage(&response, false)?;
 
         let mut parsed_message = Message::new(role, content);
+        parsed_message.reasoning_details = message
+            .get("reasoning_details")
+            .filter(|v| !v.is_null())
+            .cloned();
         parsed_message.reasoning_content = message
             .get("reasoning_content")
             .and_then(|value| value.as_str())
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .or_else(|| {
+                if parsed_message.reasoning_details.is_none() {
+                    message
+                        .get("reasoning")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            });
 
         Ok(ChatResponse {
             message: parsed_message,
@@ -693,6 +884,38 @@ impl Provider for OpenAICompatibleProvider {
     ) -> Result<ChatResponse, ProviderError> {
         self.send_chat_request_with_choice(messages, Some(tools), true)
             .await
+    }
+
+    async fn chat_structured_json(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        schema_name: &str,
+        schema: &serde_json::Value,
+    ) -> Result<ChatResponse, ProviderError> {
+        let rf = structured_response_format(
+            &self.config.base_url,
+            &self.config.model,
+            schema_name,
+            schema,
+        );
+        let tools_opt = (!tools.is_empty()).then_some(tools);
+        match self
+            .send_chat_request_with_options(messages, tools_opt, !tools.is_empty(), Some(rf))
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) if should_fallback_from_structured_output(&err) => {
+                tracing::debug!(
+                    model = %self.config.model,
+                    reason = %err,
+                    "provider rejected response_format; retrying without structured output constraint"
+                );
+                self.send_chat_request_with_options(messages, tools_opt, !tools.is_empty(), None)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn count_tokens(&self, text: &str) -> u64 {
@@ -791,7 +1014,66 @@ impl AnthropicProvider {
                     raw.push(("user", serde_json::json!(msg.content)));
                 }
                 Role::Assistant => {
+                    if let Some(blocks) = msg
+                        .reasoning_details
+                        .as_ref()
+                        .and_then(|d| d.get("anthropic_content"))
+                        .and_then(|v| v.as_array())
+                    {
+                        let raw_tool_ids: Vec<&str> = blocks
+                            .iter()
+                            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+                            .filter_map(|b| b.get("id").and_then(|id| id.as_str()))
+                            .collect();
+                        let attached_tool_ids: Vec<&str> = msg
+                            .tool_calls
+                            .as_ref()
+                            .map(|tcs| tcs.iter().map(|tc| tc.id.as_str()).collect())
+                            .unwrap_or_default();
+                        if raw_tool_ids == attached_tool_ids {
+                            // Echo the exact original Anthropic content block array
+                            // verbatim so interleaved `[thinking, text, tool_use, ...]`
+                            // order and block boundaries are never altered.
+                            raw.push(("assistant", serde_json::Value::Array(blocks.clone())));
+                            index += 1;
+                            continue;
+                        }
+                        // If tool execution was skipped (e.g. cost cap stopped
+                        // before running tools), strip unexecuted `tool_use`
+                        // blocks so resumed conversations never send dangling
+                        // `tool_use` blocks without `tool_result`.
+                        let mut filtered: Vec<serde_json::Value> = blocks
+                            .iter()
+                            .filter(|b| b.get("type").and_then(|t| t.as_str()) != Some("tool_use"))
+                            .cloned()
+                            .collect();
+                        if let Some(tool_calls) = &msg.tool_calls {
+                            filtered.extend(tool_calls.iter().map(|tc| {
+                                serde_json::json!({
+                                    "type": "tool_use",
+                                    "id": tc.id,
+                                    "name": tc.name,
+                                    "input": tc.arguments,
+                                })
+                            }));
+                        }
+                        raw.push(("assistant", serde_json::Value::Array(filtered)));
+                        index += 1;
+                        continue;
+                    }
+
                     let mut content_blocks = Vec::new();
+                    if let Some(serde_json::Value::Array(thinking_blocks)) = &msg.reasoning_details
+                    {
+                        for block in thinking_blocks {
+                            if matches!(
+                                block.get("type").and_then(|t| t.as_str()),
+                                Some("thinking" | "redacted_thinking")
+                            ) {
+                                content_blocks.push(block.clone());
+                            }
+                        }
+                    }
                     if !msg.content.is_empty() {
                         content_blocks.push(serde_json::json!({
                             "type": "text",
@@ -937,16 +1219,20 @@ impl AnthropicProvider {
     }
 
     fn parse_response(data: &serde_json::Value) -> Result<ChatResponse, ProviderError> {
-        // Extract text content and tool calls from Anthropic response
+        // Extract thinking blocks, text content, and tool calls from Anthropic response
         let content_blocks = data["content"]
             .as_array()
             .ok_or_else(|| malformed_response("Missing content array"))?;
 
+        let mut has_thinking = false;
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
 
         for block in content_blocks {
             match block["type"].as_str() {
+                Some("thinking" | "redacted_thinking") => {
+                    has_thinking = true;
+                }
                 Some("text") => {
                     if let Some(text) = block["text"].as_str() {
                         text_parts.push(text.to_string());
@@ -957,6 +1243,7 @@ impl AnthropicProvider {
                         id: block["id"].as_str().unwrap_or("").to_string(),
                         name: block["name"].as_str().unwrap_or("").to_string(),
                         arguments: block["input"].clone(),
+                        extra_content: None,
                     });
                 }
                 _ => {}
@@ -972,8 +1259,15 @@ impl AnthropicProvider {
             None => FinishReason::Stop,
         };
 
+        let mut parsed_msg = Message::new(Role::Assistant, content);
+        if has_thinking {
+            parsed_msg.reasoning_details = Some(serde_json::json!({
+                "anthropic_content": content_blocks
+            }));
+        }
+
         Ok(ChatResponse {
-            message: Message::new(Role::Assistant, content),
+            message: parsed_msg,
             usage: response_usage(data, true)?,
             finish_reason,
             tool_calls: if tool_calls.is_empty() {
@@ -1066,6 +1360,17 @@ impl CustomProvider {
         tools: &[ToolDef],
         disable_tool_calls: bool,
     ) -> Result<ChatResponse, ProviderError> {
+        self.send_chat_with_options(messages, tools, disable_tool_calls, None)
+            .await
+    }
+
+    async fn send_chat_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        disable_tool_calls: bool,
+        response_format: Option<serde_json::Value>,
+    ) -> Result<ChatResponse, ProviderError> {
         let url = format!(
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
@@ -1087,6 +1392,9 @@ impl CustomProvider {
             if disable_tool_calls {
                 body["tool_choice"] = serde_json::json!("none");
             }
+        }
+        if let Some(rf) = response_format {
+            body["response_format"] = rf;
         }
 
         let auth_val = if self.config.auth_header.to_lowercase() == "authorization" {
@@ -1130,6 +1438,37 @@ impl Provider for CustomProvider {
         tools: &[ToolDef],
     ) -> Result<ChatResponse, ProviderError> {
         self.send_chat_with_choice(messages, tools, true).await
+    }
+
+    async fn chat_structured_json(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        schema_name: &str,
+        schema: &serde_json::Value,
+    ) -> Result<ChatResponse, ProviderError> {
+        let rf = structured_response_format(
+            &self.config.base_url,
+            &self.config.model,
+            schema_name,
+            schema,
+        );
+        match self
+            .send_chat_with_options(messages, tools, !tools.is_empty(), Some(rf))
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) if should_fallback_from_structured_output(&err) => {
+                tracing::debug!(
+                    model = %self.config.model,
+                    reason = %err,
+                    "custom provider rejected response_format; retrying without structured output constraint"
+                );
+                self.send_chat_with_options(messages, tools, !tools.is_empty(), None)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn count_tokens(&self, text: &str) -> u64 {
@@ -1999,18 +2338,11 @@ pub mod tests {
                 role: Role::Assistant,
                 content: "Checking both files".into(),
                 reasoning_content: None,
+                reasoning_details: None,
                 tool_call_id: None,
                 tool_calls: Some(vec![
-                    ToolCall {
-                        id: "toolu_a".into(),
-                        name: "read_file".into(),
-                        arguments: serde_json::json!({"path": "a.rs"}),
-                    },
-                    ToolCall {
-                        id: "toolu_b".into(),
-                        name: "read_file".into(),
-                        arguments: serde_json::json!({"path": "b.rs"}),
-                    },
+                    ToolCall::new("toolu_a", "read_file", serde_json::json!({"path": "a.rs"})),
+                    ToolCall::new("toolu_b", "read_file", serde_json::json!({"path": "b.rs"})),
                 ]),
             },
             Message::with_tool_call(Role::Tool, "contents of a", "toolu_a".into()),
@@ -2077,12 +2409,13 @@ pub mod tests {
                 role: Role::Assistant,
                 content: "Checking the file".into(),
                 reasoning_content: None,
+                reasoning_details: None,
                 tool_call_id: None,
-                tool_calls: Some(vec![ToolCall {
-                    id: "toolu_a".into(),
-                    name: "read_file".into(),
-                    arguments: serde_json::json!({"path": "a.rs"}),
-                }]),
+                tool_calls: Some(vec![ToolCall::new(
+                    "toolu_a",
+                    "read_file",
+                    serde_json::json!({"path": "a.rs"}),
+                )]),
             },
             Message::with_tool_call(Role::Tool, "contents of a", "toolu_a".into()),
         ];
@@ -2211,12 +2544,13 @@ pub mod tests {
                 role: Role::Assistant,
                 content: String::new(),
                 reasoning_content: None,
+                reasoning_details: None,
                 tool_call_id: None,
-                tool_calls: Some(vec![ToolCall {
-                    id: "toolu_1".into(),
-                    name: "grep".into(),
-                    arguments: serde_json::json!({"pattern": "foo"}),
-                }]),
+                tool_calls: Some(vec![ToolCall::new(
+                    "toolu_1",
+                    "grep",
+                    serde_json::json!({"pattern": "foo"}),
+                )]),
             },
             Message::with_tool_call(Role::Tool, "match line 1", "toolu_1".into()),
             Message::new(Role::User, "repeat reminder"),
@@ -2263,23 +2597,25 @@ pub mod tests {
                 role: Role::Assistant,
                 content: "Inspecting suspicious SQL query".into(),
                 reasoning_content: None,
+                reasoning_details: None,
                 tool_call_id: None,
-                tool_calls: Some(vec![ToolCall {
-                    id: "call_1".into(),
-                    name: "read_file".into(),
-                    arguments: serde_json::json!({"path": "db.rs"}),
-                }]),
+                tool_calls: Some(vec![ToolCall::new(
+                    "call_1",
+                    "read_file",
+                    serde_json::json!({"path": "db.rs"}),
+                )]),
             },
             Message {
                 role: Role::Assistant,
                 content: String::new(),
                 reasoning_content: None,
+                reasoning_details: None,
                 tool_call_id: None,
-                tool_calls: Some(vec![ToolCall {
-                    id: "call_2".into(),
-                    name: "grep".into(),
-                    arguments: serde_json::json!({"pattern": "SELECT"}),
-                }]),
+                tool_calls: Some(vec![ToolCall::new(
+                    "call_2",
+                    "grep",
+                    serde_json::json!({"pattern": "SELECT"}),
+                )]),
             },
         ];
         let serialized = serialize_messages_openai(&messages);
@@ -2380,5 +2716,289 @@ pub mod tests {
         );
         assert_eq!(messages[0]["content"], "Checking the selected file.");
         assert_eq!(messages[0]["tool_calls"][0]["id"], "read-1");
+    }
+
+    #[test]
+    fn test_openrouter_reasoning_details_and_gemini_extra_content_round_trip() {
+        let details = serde_json::json!([
+            {
+                "type": "reasoning.text",
+                "text": "Let me inspect src/auth.rs.",
+                "index": 0
+            },
+            {
+                "type": "reasoning.encrypted",
+                "data": "encrypted_thought_sig_abc",
+                "format": "google-gemini-v1",
+                "index": 0
+            }
+        ]);
+        let extra = serde_json::json!({
+            "google": { "thought_signature": "direct_gemini_thought_sig_xyz" }
+        });
+        let mut response = OpenAICompatibleProvider::parse_response(serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning": "Let me inspect src/auth.rs.",
+                    "reasoning_details": details,
+                    "tool_calls": [{
+                        "id": "call_gem_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"src/auth.rs\"}"
+                        },
+                        "extra_content": extra
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42}
+        }))
+        .unwrap();
+
+        assert_eq!(response.message.reasoning_details, Some(details.clone()));
+        assert!(
+            response.message.reasoning_content.is_none(),
+            "when reasoning_details is present without reasoning_content, avoid duplicating plain reasoning"
+        );
+        assert_eq!(
+            response.tool_calls.as_ref().unwrap()[0].extra_content,
+            Some(extra.clone())
+        );
+
+        response.message.tool_calls = response.tool_calls;
+        let serialized = serialize_messages_openai(&[response.message]);
+        assert_eq!(serialized[0]["reasoning_details"], details);
+        assert!(serialized[0].get("reasoning_content").is_none());
+        assert_eq!(
+            serialized[0]["tool_calls"][0]["extra_content"], extra,
+            "direct Gemini thought_signature on tool_calls must survive round-trip"
+        );
+    }
+
+    #[test]
+    fn test_anthropic_thinking_and_redacted_thinking_blocks_round_trip() {
+        let raw_response = serde_json::json!({
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "Checking SQL parameter binding...",
+                    "signature": "anth_sig_001"
+                },
+                {
+                    "type": "redacted_thinking",
+                    "data": "redacted_blob_002"
+                },
+                {
+                    "type": "text",
+                    "text": "Reading src/db.rs"
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_think_1",
+                    "name": "read_file",
+                    "input": {"path": "src/db.rs"}
+                }
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 40, "output_tokens": 25}
+        });
+
+        let mut parsed = AnthropicProvider::parse_response(&raw_response).unwrap();
+        parsed.message.tool_calls = parsed.tool_calls;
+
+        let messages = vec![
+            Message::new(Role::User, "Audit src/db.rs"),
+            parsed.message,
+            Message::with_tool_call(Role::Tool, "fn ok() {}", "toolu_think_1".into()),
+        ];
+        let converted = AnthropicProvider::convert_messages_to_anthropic(&messages);
+        let assistant_blocks = converted[1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks.len(), 4);
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert_eq!(assistant_blocks[0]["signature"], "anth_sig_001");
+        assert_eq!(assistant_blocks[1]["type"], "redacted_thinking");
+        assert_eq!(assistant_blocks[1]["data"], "redacted_blob_002");
+        assert_eq!(assistant_blocks[2]["type"], "text");
+        assert_eq!(assistant_blocks[3]["type"], "tool_use");
+    }
+
+    #[test]
+    fn test_structured_response_format_selects_schema_or_json_object() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"findings": {"type": "array"}},
+            "required": ["findings"],
+            "additionalProperties": false
+        });
+        let openai_rf = structured_response_format(
+            "https://api.openai.com/v1",
+            "gpt-5.4-mini",
+            "clausura_findings",
+            &schema,
+        );
+        assert_eq!(openai_rf["type"], "json_schema");
+        assert_eq!(openai_rf["json_schema"]["name"], "clausura_findings");
+        assert_eq!(openai_rf["json_schema"]["strict"], true);
+
+        let gemini_rf = structured_response_format(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-3.8-flash",
+            "clausura_findings",
+            &schema,
+        );
+        assert_eq!(gemini_rf["type"], "json_schema");
+
+        let deepseek_rf = structured_response_format(
+            "https://api.deepseek.com/v1",
+            "deepseek-flash",
+            "clausura_findings",
+            &schema,
+        );
+        assert_eq!(deepseek_rf, serde_json::json!({"type": "json_object"}));
+
+        let openrouter_ds_rf = structured_response_format(
+            "https://openrouter.ai/api/v1",
+            "deepseek/deepseek-v4-pro",
+            "clausura_findings",
+            &schema,
+        );
+        assert_eq!(openrouter_ds_rf, serde_json::json!({"type": "json_object"}));
+    }
+
+    #[tokio::test]
+    async fn test_chat_structured_json_falls_back_on_http_400_including_under_budget() {
+        let server = MockServer::start().await;
+        // Reject requests carrying `response_format` with HTTP 400.
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/chat/completions"))
+            .and(matchers::body_string_contains("\"response_format\""))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {"message": "response_format json_schema is not supported by this model"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Succeed on the automatic fallback without `response_format`.
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": "{\"findings\":[]}"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 8, "total_tokens": 128}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let inner = OpenAICompatibleProvider::new(OpenAIProviderConfig {
+            base_url: server.uri(),
+            api_key: "sk-test".into(),
+            model: "gpt-5.4-mini".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut task = priced_task("openai", "gpt-5.4-mini");
+        task.pricing.insert(
+            "gpt-5.4-mini".into(),
+            crate::types::ModelPrice {
+                input_per_million: 1.0,
+                output_per_million: 2.0,
+            },
+        );
+        let budget = Budget::new(&task).unwrap().unwrap();
+        let metered = MeteredProvider::new(&inner, budget.clone());
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"findings": {"type": "array"}},
+            "required": ["findings"],
+            "additionalProperties": false
+        });
+        let resp = metered
+            .chat_structured_json(
+                &[Message::new(Role::User, "Return JSON findings")],
+                &[],
+                "clausura_findings",
+                &schema,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.message.content, "{\"findings\":[]}");
+        assert!(budget.stopped().is_none());
+        assert!(budget.spent() > 0.0);
+    }
+
+    #[test]
+    fn test_anthropic_interleaved_thinking_preserves_exact_block_order() {
+        let raw_response = serde_json::json!({
+            "content": [
+                {"type": "thinking", "thinking": "first thought", "signature": "sig_1"},
+                {"type": "text", "text": "Checking file A"},
+                {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.rs"}},
+                {"type": "thinking", "thinking": "second thought", "signature": "sig_2"},
+                {"type": "tool_use", "id": "toolu_2", "name": "read_file", "input": {"path": "b.rs"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 30, "output_tokens": 20}
+        });
+        let mut parsed = AnthropicProvider::parse_response(&raw_response).unwrap();
+        // Before attaching `tool_calls` (e.g. cost-capped stop before tool execution),
+        // unexecuted `tool_use` blocks must NOT be replayed on resume.
+        let unexecuted = AnthropicProvider::convert_messages_to_anthropic(&[
+            Message::new(Role::User, "Audit"),
+            parsed.message.clone(),
+        ]);
+        let unexec_blocks = unexecuted[1]["content"].as_array().unwrap();
+        assert_eq!(unexec_blocks.len(), 3);
+        assert!(unexec_blocks.iter().all(|b| b["type"] != "tool_use"));
+
+        parsed.message.tool_calls = parsed.tool_calls;
+
+        let converted = AnthropicProvider::convert_messages_to_anthropic(&[
+            Message::new(Role::User, "Audit"),
+            parsed.message,
+        ]);
+        let blocks = converted[1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[2]["type"], "tool_use");
+        assert_eq!(blocks[3]["type"], "thinking");
+        assert_eq!(blocks[3]["signature"], "sig_2");
+        assert_eq!(blocks[4]["type"], "tool_use");
+    }
+
+    #[test]
+    fn test_should_fallback_from_structured_output_rejects_malformed_200_and_404() {
+        assert!(should_fallback_from_structured_output(
+            &ProviderError::BadRequest(
+                "HTTP 400 Bad Request: response_format json_schema is not supported".into()
+            )
+        ));
+        assert!(!should_fallback_from_structured_output(
+            &ProviderError::BadRequest("Missing choices[0]".into())
+        ));
+        assert!(!should_fallback_from_structured_output(
+            &ProviderError::BadRequest("HTTP 404 Not Found: model not found".into())
+        ));
+        assert!(!should_fallback_from_structured_output(
+            &ProviderError::BadRequest(
+                "HTTP 400 Bad Request: Invalid signature in thinking block".into()
+            )
+        ));
+        assert!(!should_fallback_from_structured_output(
+            &ProviderError::BadRequest(
+                "HTTP 400 Bad Request: invalid_request_error: temperature 2.5 is unsupported"
+                    .into()
+            )
+        ));
     }
 }

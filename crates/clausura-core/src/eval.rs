@@ -159,6 +159,16 @@ pub struct RunMetrics {
     /// Findings filtered out by the optional pre-gating verifier.
     #[serde(default)]
     pub verification_filtered: u32,
+    /// False-positive findings reported (excess over `max_findings` plus
+    /// findings whose `rule_id` is absent from non-empty `ground_truth`).
+    #[serde(default)]
+    pub false_positive_findings: u32,
+    /// Kept findings carrying a workspace-validated `suggestion` fix block.
+    #[serde(default)]
+    pub suggestions_count: u32,
+    /// Billed or offline-estimated USD cost for this run (when pricing is known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     /// Execution outcome from the executor, independent of event-log health.
     #[serde(default)]
     pub status: crate::types::RunStatus,
@@ -241,6 +251,12 @@ pub fn metrics_from_run(
         output_tokens: report.token_usage.output_tokens,
         total_tokens: report.token_usage.total_tokens,
         findings_count: report.findings.len() as u32,
+        suggestions_count: report
+            .findings
+            .iter()
+            .filter(|f| f.suggestion.is_some())
+            .count() as u32,
+        cost_usd: report.cost_usd,
         truth_total: ground_truth.len() as u32,
         verification_filtered: report
             .verification
@@ -271,8 +287,9 @@ pub fn metrics_from_run(
     }
     m.recovered = !m.truncated && m.recovery_attempts > 0;
 
-    // Ground truth evaluation (rule-level and optional location-level).
+    // Ground truth evaluation (rule-level, negative/clean rules, and optional location-level).
     let truth_ids: Vec<&str> = ground_truth.iter().map(|r| r.rule_id.as_str()).collect();
+    let mut false_positives = 0u32;
     for rule in ground_truth {
         let matching: Vec<&crate::types::Finding> = report
             .findings
@@ -280,12 +297,22 @@ pub fn metrics_from_run(
             .filter(|f| f.rule_id == rule.rule_id)
             .collect();
         let count = matching.len() as u32;
-        if count >= rule.min_findings {
+        let effective_max = rule
+            .max_findings
+            .or_else(|| (rule.min_findings == 0).then_some(0));
+        if rule.min_findings == 0 {
+            // Do not award negative/clean-rule credit when the review itself
+            // failed or ended incomplete (e.g. exit 2 before finishing sweep).
+            if !m.truncated && effective_max.is_none_or(|max| count <= max) {
+                m.truth_matched += 1;
+            }
+        } else if count >= rule.min_findings {
             m.truth_matched += 1;
         }
-        if let Some(max) = rule.max_findings {
+        if let Some(max) = effective_max {
             if count > max {
                 m.truth_overreported += 1;
+                false_positives += count - max;
             }
         }
         for exp in &rule.locations {
@@ -320,9 +347,13 @@ pub fn metrics_from_run(
         .map(|f| f.rule_id.clone())
         .filter(|id| !truth_ids.contains(&id.as_str()))
         .collect();
+    if !ground_truth.is_empty() {
+        false_positives += unexpected.len() as u32;
+    }
     unexpected.sort();
     unexpected.dedup();
     m.unexpected_rule_ids = unexpected;
+    m.false_positive_findings = false_positives;
 
     m
 }
@@ -375,6 +406,25 @@ pub struct VariantSummary {
     pub truth_total: u32,
     /// Ground-truth rules over-reported across runs (findings > max_findings).
     pub truth_overreported: u32,
+    /// Mean false-positive findings per run (`None` when deserialized from
+    /// pre-v2.2 baseline reports that did not record false-positive counts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_false_positives: Option<f64>,
+    /// Mean validated code-fix suggestions emitted per run.
+    #[serde(default)]
+    pub mean_suggestions: f64,
+    /// Mean USD cost per run (billed or offline-estimated from bundled pricing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_cost_usd: Option<f64>,
+    /// Pooled location-level recall across runs when ground truth specifies locations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_recall: Option<f64>,
+    /// Expected locations matched across runs.
+    #[serde(default)]
+    pub location_matched: u32,
+    /// Total expected locations across runs.
+    #[serde(default)]
+    pub location_total: u32,
     /// Unexpected rule_ids seen across runs.
     pub unexpected_rule_ids: Vec<String>,
     /// Unaggregated outcomes used to build this summary.
@@ -456,6 +506,29 @@ pub fn summarize_variant(runs: &[RunMetrics]) -> VariantSummary {
     s.truth_matched = matched;
     s.truth_total = total;
     s.truth_overreported = runs.iter().map(|m| m.truth_overreported).sum();
+    s.mean_false_positives = Some(mean(
+        &runs
+            .iter()
+            .map(|m| m.false_positive_findings as f64)
+            .collect::<Vec<_>>(),
+    ));
+    s.mean_suggestions = mean(
+        &runs
+            .iter()
+            .map(|m| m.suggestions_count as f64)
+            .collect::<Vec<_>>(),
+    );
+    let costs: Vec<f64> = runs.iter().filter_map(|m| m.cost_usd).collect();
+    s.mean_cost_usd = (!costs.is_empty()).then(|| mean(&costs));
+    let loc_matched: u32 = runs.iter().map(|m| m.location_matched).sum();
+    let loc_total: u32 = runs.iter().map(|m| m.location_total).sum();
+    s.location_matched = loc_matched;
+    s.location_total = loc_total;
+    s.location_recall = if loc_total > 0 {
+        Some(loc_matched as f64 / loc_total as f64)
+    } else {
+        None
+    };
     let mut unexpected: Vec<String> = runs
         .iter()
         .flat_map(|m| m.unexpected_rule_ids.clone())
@@ -504,19 +577,24 @@ impl EvalReport {
             self.generated_at, self.branch, self.commit, self.model
         ));
         out.push_str(
-            "| scenario | variant | runs | success | recall | over-report | mean tokens | mean LLM calls | \
+            "| scenario | variant | runs | success | recall | false-pos/run | suggestions/run | $/run | over-report | mean tokens | mean LLM calls | \
              mean time (s) | compactions | spills | reminders | recovery success |\n\
-             |----------|---------|------|---------|--------|-------------|-------------|----------------|--------------|-------------|--------|-----------|-------------------|\n",
+             |----------|---------|------|---------|--------|---------------|-----------------|-------|-------------|-------------|----------------|--------------|-------------|--------|-----------|-------------------|\n",
         );
         for s in &self.scenarios {
             for v in &s.variants {
                 out.push_str(&format!(
-                    "| {} | {} | {} | {:.0}% | {:.0}% | {} | {:.0} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.0}%\n",
+                    "| {} | {} | {} | {:.0}% | {:.0}% | {:.1} | {:.1} | {} | {} | {:.0} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.0}% |\n",
                     s.name,
                     v.variant,
                     v.runs,
                     v.success_rate * 100.0,
                     v.recall * 100.0,
+                    v.mean_false_positives
+                        .map(|fp| format!("{fp:.1}"))
+                        .unwrap_or_else(|| "—".to_string()),
+                    v.mean_suggestions,
+                    format_cost_cell(v.mean_cost_usd),
                     v.truth_overreported,
                     v.mean_total_tokens,
                     v.mean_llm_requests,
@@ -529,6 +607,13 @@ impl EvalReport {
             }
         }
         out
+    }
+}
+
+fn format_cost_cell(cost: Option<f64>) -> String {
+    match cost {
+        Some(c) => format!("${c:.4}"),
+        None => "—".to_string(),
     }
 }
 
@@ -553,8 +638,8 @@ pub fn compare_reports(baseline: &EvalReport, current: &EvalReport) -> String {
         baseline.commit, current.commit
     ));
     out.push_str(
-        "| scenario | variant | success | recall | over-report | mean tokens | mean LLM calls | compactions | spills | recovery success |\n\
-         |----------|---------|---------|--------|-------------|-------------|----------------|-------------|--------|------------------|\n",
+        "| scenario | variant | success | recall | false-pos/run | $/run | over-report | mean tokens | mean LLM calls | compactions | spills | recovery success |\n\
+         |----------|---------|---------|--------|---------------|-------|-------------|-------------|----------------|-------------|--------|------------------|\n",
     );
     for s in &current.scenarios {
         for v in &s.variants {
@@ -562,6 +647,20 @@ pub fn compare_reports(baseline: &EvalReport, current: &EvalReport) -> String {
                 Some(b) => {
                     let (sd, sa) = delta(v.success_rate, b.success_rate);
                     let (rd, ra) = delta(v.recall, b.recall);
+                    let fp_delta = match (v.mean_false_positives, b.mean_false_positives) {
+                        (Some(cur_fp), Some(old_fp)) => {
+                            let (fd, fa) = delta(cur_fp, old_fp);
+                            format!("{fa}{fd:+.1}")
+                        }
+                        _ => "—".to_string(),
+                    };
+                    let cost_delta = match (v.mean_cost_usd, b.mean_cost_usd) {
+                        (Some(cur_c), Some(old_c)) => {
+                            let (cd_usd, ca_usd) = delta(cur_c, old_c);
+                            format!("{ca_usd}{cd_usd:+.4}")
+                        }
+                        _ => "—".to_string(),
+                    };
                     let (td, ta) = delta(v.mean_total_tokens, b.mean_total_tokens);
                     let (ld, la) = delta(v.mean_llm_requests, b.mean_llm_requests);
                     let (cd, ca) = delta(v.mean_compactions, b.mean_compactions);
@@ -569,13 +668,15 @@ pub fn compare_reports(baseline: &EvalReport, current: &EvalReport) -> String {
                     let (yd, ya) = delta(v.recovery_success_rate, b.recovery_success_rate);
                     let (od, oa) = delta(v.truth_overreported as f64, b.truth_overreported as f64);
                     out.push_str(&format!(
-                        "| {} | {} | {}{:+.1}pp | {}{:+.1}pp | {}{:+.0} | {}{:+.0} | {}{:+.1} | {}{:+.1} | {}{:+.1} | {}{:+.1}pp\n",
+                        "| {} | {} | {}{:+.1}pp | {}{:+.1}pp | {} | {} | {}{:+.0} | {}{:+.0} | {}{:+.1} | {}{:+.1} | {}{:+.1} | {}{:+.1}pp |\n",
                         s.name,
                         v.variant,
                         sa,
                         sd * 100.0,
                         ra,
                         rd * 100.0,
+                        fp_delta,
+                        cost_delta,
                         oa,
                         od,
                         ta,
@@ -591,7 +692,7 @@ pub fn compare_reports(baseline: &EvalReport, current: &EvalReport) -> String {
                     ));
                 }
                 None => out.push_str(&format!(
-                    "| {} | {} | — (new variant, no baseline) | | | | | | | |\n",
+                    "| {} | {} | — (new variant, no baseline) | | | | | | | | | |\n",
                     s.name, v.variant
                 )),
             }
@@ -727,6 +828,57 @@ impl MatrixModelReport {
         }
     }
 
+    fn mean_false_positives(&self) -> Option<f64> {
+        let mut weighted_sum = 0.0;
+        let mut fp_runs = 0u32;
+        for v in self.variants() {
+            if let Some(fp) = v.mean_false_positives {
+                weighted_sum += fp * v.runs as f64;
+                fp_runs += v.runs;
+            }
+        }
+        if fp_runs > 0 {
+            Some(weighted_sum / fp_runs as f64)
+        } else {
+            None
+        }
+    }
+
+    fn mean_suggestions(&self) -> f64 {
+        let runs = self.total_runs();
+        if runs == 0 {
+            0.0
+        } else {
+            self.variants()
+                .map(|v| v.mean_suggestions * v.runs as f64)
+                .sum::<f64>()
+                / runs as f64
+        }
+    }
+
+    fn mean_cost_usd(&self) -> Option<f64> {
+        let mut weighted_sum = 0.0;
+        let mut priced_runs = 0u32;
+        for v in self.variants() {
+            if !v.run_metrics.is_empty() {
+                for r in &v.run_metrics {
+                    if let Some(c) = r.cost_usd {
+                        weighted_sum += c;
+                        priced_runs += 1;
+                    }
+                }
+            } else if let Some(c) = v.mean_cost_usd {
+                weighted_sum += c * v.runs as f64;
+                priced_runs += v.runs;
+            }
+        }
+        if priced_runs > 0 {
+            Some(weighted_sum / priced_runs as f64)
+        } else {
+            None
+        }
+    }
+
     /// Recall for one scenario across its variants (micro, pooled).
     fn scenario_recall(&self, scenario: &str) -> Option<f64> {
         let s = self.report.scenarios.iter().find(|s| s.name == scenario)?;
@@ -773,20 +925,20 @@ impl MatrixReport {
         );
 
         out.push_str(
-            "| model | rule recall | success | tokens/run | LLM calls/run | time/run (s) | total tokens |\n\
-             |-------|--------|---------|------------|---------------|--------------|--------------|\n",
+            "| model | rule recall | success | false-pos/run | suggestions/run | $/run | tokens/run | LLM calls/run | time/run (s) | total tokens |\n\
+             |-------|--------|---------|---------------|-----------------|-------|------------|---------------|--------------|--------------|\n",
         );
         for m in &self.models {
             if let Some(error) = &m.error {
                 out.push_str(&format!(
-                    "| `{}` | eval failed: {} | | | | | |\n",
+                    "| `{}` | eval failed: {} | | | | | | | | |\n",
                     m.model, error
                 ));
                 continue;
             }
             if m.total_runs() > 0 && m.total_tokens() == 0.0 {
                 out.push_str(&format!(
-                    "| `{}` | no tokens billed — provider/auth failure, not a recall result | | | | | |\n",
+                    "| `{}` | no tokens billed — provider/auth failure, not a recall result | | | | | | | | |\n",
                     m.model
                 ));
                 continue;
@@ -807,12 +959,17 @@ impl MatrixReport {
                 .map(|v| v.mean_duration_ms * v.runs as f64)
                 .sum();
             out.push_str(&format!(
-                "| `{}` | {:.0}% ({}/{}) | {:.0}% | {:.0} | {:.1} | {:.1} | {:.0} |\n",
+                "| `{}` | {:.0}% ({}/{}) | {:.0}% | {} | {:.1} | {} | {:.0} | {:.1} | {:.1} | {:.0} |\n",
                 m.model,
                 recall * 100.0,
                 matched,
                 total,
                 m.mean_success() * 100.0,
+                m.mean_false_positives()
+                    .map(|fp| format!("{fp:.1}"))
+                    .unwrap_or_else(|| "—".to_string()),
+                m.mean_suggestions(),
+                format_cost_cell(m.mean_cost_usd()),
                 m.total_tokens() / runs,
                 llm_calls / runs,
                 duration / runs / 1000.0,
@@ -1076,11 +1233,13 @@ pub async fn run_eval(eval_path: &Path, opts: &EvalOptions) -> Result<EvalReport
             for run_index in 0..runs {
                 let m = run_once(scenario, variant, &ws_src, run_index, &api_key, opts).await?;
                 eprintln!(
-                    "    run {}: exit={} truncated={} tokens={} recall={:.0}%",
+                    "    run {}: exit={} truncated={} tokens={} cost={} false_pos={} recall={:.0}%",
                     run_index,
                     m.exit_code,
                     m.truncated,
                     m.total_tokens,
+                    format_cost_cell(m.cost_usd),
+                    m.false_positive_findings,
                     m.recall() * 100.0
                 );
                 run_metrics.push(m);
@@ -1167,6 +1326,7 @@ async fn run_once(
         &config,
         ExecutionOptions {
             preserve_archives: true,
+            estimate_uncapped_cost: true,
             ..Default::default()
         },
     )
@@ -1772,5 +1932,101 @@ models:
         assert_eq!(m.location_total, 2);
         assert_eq!(m.location_recall(), Some(0.5));
         assert_eq!(m.verification_filtered, 3);
+    }
+
+    #[test]
+    fn test_clean_pr_zero_finding_rules_penalize_false_positives_and_track_cost_and_suggestions() {
+        let truth = vec![
+            GroundTruthRule {
+                rule_id: "sql-injection".into(),
+                min_findings: 0,
+                max_findings: Some(0),
+                locations: vec![],
+            },
+            GroundTruthRule {
+                rule_id: "hardcoded-secret".into(),
+                min_findings: 0,
+                max_findings: Some(0),
+                locations: vec![],
+            },
+            GroundTruthRule {
+                rule_id: "xss".into(),
+                min_findings: 0,
+                max_findings: None, // min_findings == 0 defaults effective_max to 0
+                locations: vec![],
+            },
+        ];
+
+        // Clean run: 0 findings reported -> 3/3 clean rules satisfied (100%), 0 false positives.
+        let mut clean_report = empty_report();
+        clean_report.cost_usd = Some(0.0025);
+        let clean_m = metrics_from_run("clean", "default", 0, &clean_report, &[], &truth);
+        assert_eq!(clean_m.truth_matched, 3);
+        assert_eq!(clean_m.recall(), 1.0);
+        assert_eq!(clean_m.false_positive_findings, 0);
+        assert_eq!(clean_m.truth_overreported, 0);
+
+        // Noisy run: 1 hallucinated sql-injection (with suggestion) + 1 unexpected rule.
+        let mut noisy_report = empty_report();
+        noisy_report.cost_usd = Some(0.0035);
+        let mut fp = finding("sql-injection");
+        fp.suggestion = Some("sqlx::query(\"SELECT 1\")".into());
+        noisy_report.findings = vec![fp, finding("nitpick-style")];
+        let noisy_m = metrics_from_run("clean", "default", 1, &noisy_report, &[], &truth);
+        assert_eq!(
+            noisy_m.truth_matched, 2,
+            "sql-injection clean rule must NOT match when 1 false positive was reported"
+        );
+        assert_eq!(noisy_m.truth_overreported, 1);
+        assert_eq!(noisy_m.false_positive_findings, 2);
+        assert_eq!(noisy_m.suggestions_count, 1);
+
+        let summary = summarize_variant(&[clean_m, noisy_m]);
+        assert!((summary.mean_false_positives.unwrap() - 1.0).abs() < 1e-9);
+        assert!((summary.mean_suggestions - 0.5).abs() < 1e-9);
+        assert!((summary.mean_cost_usd.unwrap() - 0.0030).abs() < 1e-9);
+
+        // Errored/incomplete runs must NOT earn clean-rule matches from an empty findings list.
+        let mut errored_report = empty_report();
+        errored_report.exit_code = 2;
+        errored_report.status = crate::types::RunStatus::Error;
+        let errored_m = metrics_from_run("clean", "default", 2, &errored_report, &[], &truth);
+        assert_eq!(errored_m.truth_matched, 0);
+        assert_eq!(errored_m.recall(), 0.0);
+
+        // Legacy baselines without `mean_false_positives` render `—` instead of a fake +1.0 regression.
+        let legacy_baseline = EvalReport {
+            generated_at: "old".into(),
+            commit: "v2.1".into(),
+            branch: "main".into(),
+            source_tree_dirty: None,
+            model: "m".into(),
+            scenarios: vec![ScenarioSummary {
+                name: "clean".into(),
+                variants: vec![VariantSummary {
+                    scenario: "clean".into(),
+                    variant: "default".into(),
+                    runs: 2,
+                    mean_false_positives: None,
+                    ..Default::default()
+                }],
+            }],
+        };
+        let current_report = EvalReport {
+            generated_at: "new".into(),
+            commit: "v2.2".into(),
+            branch: "main".into(),
+            source_tree_dirty: None,
+            model: "m".into(),
+            scenarios: vec![ScenarioSummary {
+                name: "clean".into(),
+                variants: vec![summary],
+            }],
+        };
+        let cmp_md = compare_reports(&legacy_baseline, &current_report);
+        assert!(
+            cmp_md.contains("| — | — |"),
+            "missing baseline false-pos and cost must render as unavailable, got:\n{cmp_md}"
+        );
     }
 }

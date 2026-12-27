@@ -92,6 +92,19 @@ impl LlmJudgeVerifier {
         Self { provider }
     }
 
+    fn judge_response_json_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "probability": { "type": "number" },
+                "genuine": { "type": "boolean" },
+                "reason": { "type": "string" }
+            },
+            "required": ["probability", "genuine", "reason"],
+            "additionalProperties": false
+        })
+    }
+
     fn parse_judge_probability(content: &str) -> Result<f64, JevError> {
         let trimmed = content.trim();
         let val: serde_json::Value = serde_json::from_str(trimmed)
@@ -148,7 +161,12 @@ impl FindingVerifier for LlmJudgeVerifier {
         ];
         let resp = self
             .provider
-            .chat(&messages)
+            .chat_structured_json(
+                &messages,
+                &[],
+                "clausura_finding_verification",
+                &Self::judge_response_json_schema(),
+            )
             .await
             .map_err(|e| JevError::Provider(e.to_string()))?;
         Self::parse_judge_probability(&resp.message.content)
@@ -291,7 +309,16 @@ pub async fn verify_findings_with_context(
     workspace: Option<&Path>,
     fallback_provider: Option<Arc<dyn Provider>>,
 ) -> (Vec<Finding>, Option<VerificationSummary>) {
-    verify_with_budget(config, findings, workspace, fallback_provider, None, false).await
+    verify_with_budget(
+        config,
+        findings,
+        workspace,
+        fallback_provider,
+        None,
+        None,
+        false,
+    )
+    .await
 }
 
 pub(crate) async fn verify_with_budget(
@@ -299,7 +326,8 @@ pub(crate) async fn verify_with_budget(
     findings: Vec<Finding>,
     workspace: Option<&Path>,
     fallback_provider: Option<Arc<dyn Provider>>,
-    meter: Option<(&crate::provider::UsageCounter, &crate::cost::Budget)>,
+    usage_counter: Option<&crate::provider::UsageCounter>,
+    budget: Option<&crate::cost::Budget>,
     staged_only: bool,
 ) -> (Vec<Finding>, Option<VerificationSummary>) {
     if !config.enabled || findings.is_empty() {
@@ -366,18 +394,22 @@ pub(crate) async fn verify_with_budget(
                 );
                 return (findings, None);
             };
-            let judge_provider = match meter {
-                Some((usage, budget)) => {
+            let judge_provider = match (usage_counter, budget) {
+                (Some(usage), Some(budget)) => {
                     let judge_budget = config
                         .vendor
                         .as_ref()
                         .map(|vendor| budget.for_vendor(vendor));
-                    usage.track_cost(
+                    usage.track_vendor_cost(
                         judge_provider,
+                        config.vendor.as_ref(),
                         Some(judge_budget.as_ref().unwrap_or(budget)),
                     )
                 }
-                None => judge_provider,
+                (Some(usage), None) => {
+                    usage.track_vendor_cost(judge_provider, config.vendor.as_ref(), None)
+                }
+                (None, _) => judge_provider,
             };
             Arc::new(LlmJudgeVerifier::new(judge_provider))
         }
@@ -765,5 +797,55 @@ mod tests {
         assert_eq!(summary.filtered, 1);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].rule_id, "sql-injection");
+    }
+
+    #[tokio::test]
+    async fn test_llm_judge_verifier_sends_structured_json_schema_over_http() {
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/chat/completions"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["response_format"]["type"], "json_schema");
+                assert_eq!(
+                    body["response_format"]["json_schema"]["name"],
+                    "clausura_finding_verification"
+                );
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"probability\":0.15,\"genuine\":false,\"reason\":\"parameterized query\"}"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62}
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider =
+            crate::provider::OpenAICompatibleProvider::new(crate::provider::OpenAIProviderConfig {
+                base_url: server.uri(),
+                api_key: "sk-test".into(),
+                model: "gpt-5.4-mini".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let verifier: Arc<dyn FindingVerifier> =
+            Arc::new(LlmJudgeVerifier::new(Arc::new(provider)));
+        let (kept, summary) = verify_with_verifier(
+            verifier,
+            vec![make_finding("sql-injection")],
+            0.5,
+            10,
+            None,
+            10,
+        )
+        .await;
+        assert!(kept.is_empty());
+        assert_eq!(summary.unwrap().filtered, 1);
     }
 }

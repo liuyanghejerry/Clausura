@@ -275,10 +275,16 @@ mod tests {
             .restore_snapshot("ver-thread", false)
             .unwrap()
             .unwrap();
-        assert_eq!(restored.meta.version, 1);
+        assert_eq!(
+            restored.meta.version,
+            crate::checkpoint::CURRENT_CHECKPOINT_VERSION as u32
+        );
 
         let restored_at = manager.restore_at("ver-thread", &cid).unwrap().unwrap();
-        assert_eq!(restored_at.meta.version, 1);
+        assert_eq!(
+            restored_at.meta.version,
+            crate::checkpoint::CURRENT_CHECKPOINT_VERSION as u32
+        );
     }
 
     #[test]

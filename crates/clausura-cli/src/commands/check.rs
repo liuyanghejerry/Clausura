@@ -211,6 +211,7 @@ pub async fn execute(args: CheckArgs) -> i32 {
             preserve_archives: false,
             skip_sarif_output: skip_sarif,
             staged_only: args.staged,
+            ..Default::default()
         },
     )
     .await;

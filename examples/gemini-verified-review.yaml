@@ -1,0 +1,62 @@
+# Ready-to-use configuration for Google Gemini (via `vendor: gemini` alias)
+# combining an offline USD ceiling (`max_cost_usd`) with LLM-as-a-Judge
+# pre-gating false-positive verification (`verify.provider: llm`).
+#
+# Run locally or in CI:
+#   export CLAUSURA_API_KEY="$GEMINI_API_KEY"
+#   clausura check --config examples/gemini-verified-review.yaml --staged
+#   clausura run --config examples/gemini-verified-review.yaml --base origin/main --publish-review
+#
+# Inspect bundled Gemini rates offline:
+#   clausura pricing --vendor gemini
+
+version: "1"
+task:
+  name: gemini-verified-security-review
+  vendor: gemini               # Alias for `google` (https://generativelanguage.googleapis.com/v1beta/openai)
+  model: gemini-3.8-flash
+  max_cost_usd: 0.25           # Hard per-run USD cap enforced offline via bundled Models.dev rates
+  token_budget: 32000
+  max_iterations: 10
+  timeout_secs: 240
+  ambiguity_policy: fail_closed
+  on_incomplete: fail
+
+  prompt_template: |
+    Review the git diff for real security and reliability defects.
+    Verify surrounding code with `read_file` or `rg` before reporting any issue,
+    and attach an exact `suggestion` replacement block when a local fix is unambiguous.
+
+  # Optional pre-gating LLM-as-a-Judge auditor: inspects +/-15 lines of real
+  # workspace source context with native structured JSON output (`json_schema`)
+  # to suppress false positives before gating.
+  verify:
+    enabled: true
+    provider: llm
+    threshold: 0.60
+    context_lines: 15
+
+  gating:
+    - rule: sql-injection
+      description: Block on unparameterized SQL queries built from untrusted input
+      min_severity: error
+      max_findings: 0
+      action: fail
+    - rule: hardcoded-secret
+      description: Block on hardcoded credentials, tokens, or private keys
+      min_severity: error
+      max_findings: 0
+      action: fail
+    - rule: xss
+      description: Block on unescaped HTML or DOM sinks
+      min_severity: error
+      max_findings: 0
+      action: fail
+    - rule: panic-unwrap
+      description: Warn on panicking unwrap/expect in production code
+      min_severity: warning
+      max_findings: 2
+      action: warn
+      exclude_paths:
+        - "tests/**"
+        - "**/tests/**"
