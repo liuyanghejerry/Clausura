@@ -39,8 +39,38 @@ use std::time::Duration;
 
 /// Marker prefix embedded in inline review comments for cross-push deduplication.
 pub const INLINE_FINDING_MARKER_PREFIX: &str = "<!-- clausura-finding:";
+/// Marker prefix scoping an inline review thread to a specific Clausura task name
+/// so parallel Clausura jobs on the same PR/MR never deduplicate against or
+/// auto-resolve each other's threads.
+pub const INLINE_TASK_MARKER_PREFIX: &str = "<!-- clausura-task:";
+/// Marker prefix scoping a top-level overview comment to a specific Clausura task
+/// name so parallel Clausura jobs on the same PR/MR maintain separate summaries.
+pub const OVERVIEW_TASK_MARKER_PREFIX: &str = "<!-- clausura-review-task:";
 /// Marker embedded when Clausura marks a previously reported inline comment resolved.
 pub const INLINE_RESOLVED_MARKER: &str = "<!-- clausura-resolved -->";
+
+/// Normalize a free-form task name into a safe HTML-comment slug (lowercase
+/// `[a-z0-9._/]`, single `-` separators, never containing `--` so `-->` cannot
+/// appear prematurely inside HTML comment markers).
+pub fn normalize_task_slug(task_name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in task_name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '/') {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Target code-hosting platform for review publishing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -477,11 +507,21 @@ fn parse_hunk_coords(header: &str) -> Option<(u32, u32, u32, u32)> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+struct SavedBatchStatus {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    exit_code: Option<u32>,
+    #[serde(default)]
+    returncode: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SavedSummaryJson {
     #[serde(default)]
     task_id: String,
     #[serde(default)]
-    status: Option<RunStatus>,
+    status: Option<String>,
     #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
@@ -498,6 +538,56 @@ struct SavedSummaryJson {
     duration_ms: u64,
     #[serde(default)]
     verification: Option<VerificationSummary>,
+    #[serde(default)]
+    batches: Vec<SavedBatchStatus>,
+}
+
+impl SavedSummaryJson {
+    fn resolve_status(&self, sarif_incomplete: bool) -> Result<Option<RunStatus>, String> {
+        let Some(raw) = self
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        match raw {
+            "complete" => Ok(Some(RunStatus::Complete)),
+            "incomplete" => Ok(Some(RunStatus::Incomplete)),
+            "error" => Ok(Some(RunStatus::Error)),
+            // Support multi-batch aggregator summaries (e.g. `status: "failed"`):
+            // inspect per-batch statuses when available so incomplete/crashed batches
+            // never auto-resolve existing PR review threads.
+            "failed" => {
+                if !self.batches.is_empty() {
+                    if sarif_incomplete
+                        || self
+                            .batches
+                            .iter()
+                            .any(|b| b.status.as_deref() == Some("incomplete"))
+                    {
+                        Ok(Some(RunStatus::Incomplete))
+                    } else if self.batches.iter().any(|b| {
+                        b.status.as_deref() != Some("complete")
+                            || b.returncode.is_some_and(|rc| rc >= 2)
+                            || b.exit_code.is_some_and(|code| code >= 2)
+                    }) {
+                        Ok(Some(RunStatus::Error))
+                    } else {
+                        Ok(Some(RunStatus::Complete))
+                    }
+                } else if sarif_incomplete {
+                    Ok(Some(RunStatus::Incomplete))
+                } else if self.exit_code == Some(1) {
+                    Ok(Some(RunStatus::Complete))
+                } else {
+                    Ok(Some(RunStatus::Error))
+                }
+            }
+            other => Err(format!("unknown summary status '{other}'")),
+        }
+    }
 }
 
 /// Reconstructed report from saved `--sarif` / `--summary` artifacts, along
@@ -569,16 +659,29 @@ pub fn load_artifact_report(
         sanitize_finding_suggestions(ws, &mut findings);
     }
 
-    let status = saved_summary
-        .as_ref()
-        .and_then(|s| s.status)
-        .unwrap_or_else(|| {
-            if sarif_parsed.as_ref().is_some_and(|p| p.incomplete) {
+    let sarif_incomplete = sarif_parsed.as_ref().is_some_and(|p| p.incomplete);
+    let status = match saved_summary.as_ref() {
+        Some(s) => s
+            .resolve_status(sarif_incomplete)
+            .map_err(|e| {
+                let disp = summary_path
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<summary>".into());
+                format!("Failed to parse summary JSON {disp}: {e}")
+            })?
+            .unwrap_or(if sarif_incomplete {
+                RunStatus::Incomplete
+            } else {
+                RunStatus::Complete
+            }),
+        None => {
+            if sarif_incomplete {
                 RunStatus::Incomplete
             } else {
                 RunStatus::Complete
             }
-        });
+        }
+    };
 
     let reason_str = saved_summary
         .as_ref()
@@ -606,7 +709,7 @@ pub fn load_artifact_report(
     };
 
     let violations = match &saved_summary {
-        Some(s) if !s.violations.is_empty() || s.exit_code.is_some() => s.violations.clone(),
+        Some(s) if !s.violations.is_empty() => s.violations.clone(),
         _ => sarif_parsed.map(|p| p.violations).unwrap_or_default(),
     };
     let verification = saved_summary.as_ref().and_then(|s| s.verification.clone());
@@ -655,17 +758,63 @@ struct PreparedInlineComment {
     body: String,
 }
 
-/// Extract `0123456789abcdef` from `<!-- clausura-finding:0123456789abcdef -->`.
-pub fn extract_finding_fingerprint(comment_body: &str) -> Option<String> {
-    let start = comment_body.find(INLINE_FINDING_MARKER_PREFIX)?;
-    let after = &comment_body[start + INLINE_FINDING_MARKER_PREFIX.len()..];
+fn extract_marker_value(comment_body: &str, prefix: &str) -> Option<String> {
+    let start = comment_body.find(prefix)?;
+    let after = &comment_body[start + prefix.len()..];
     let end = after.find("-->")?;
-    let fp = after[..end].trim();
-    if fp.is_empty() {
+    let val = after[..end].trim();
+    if val.is_empty() {
         None
     } else {
-        Some(fp.to_string())
+        Some(val.to_string())
     }
+}
+
+/// Extract `0123456789abcdef` from `<!-- clausura-finding:0123456789abcdef -->`.
+pub fn extract_finding_fingerprint(comment_body: &str) -> Option<String> {
+    extract_marker_value(comment_body, INLINE_FINDING_MARKER_PREFIX)
+}
+
+/// Extract task slug from `<!-- clausura-task:<slug> -->` when present.
+pub fn extract_inline_task_slug(comment_body: &str) -> Option<String> {
+    extract_marker_value(comment_body, INLINE_TASK_MARKER_PREFIX)
+}
+
+/// Extract task slug from `<!-- clausura-review-task:<slug> -->` when present.
+pub fn extract_overview_task_slug(comment_body: &str) -> Option<String> {
+    extract_marker_value(comment_body, OVERVIEW_TASK_MARKER_PREFIX)
+}
+
+fn inline_comment_belongs_to_task(comment_body: &str, current_task_slug: &str) -> bool {
+    match extract_inline_task_slug(comment_body) {
+        Some(slug) => slug == current_task_slug,
+        // Legacy v2.1 inline comments without a task marker remain eligible.
+        None => true,
+    }
+}
+
+fn overview_comment_matches_task(
+    comment_body: &str,
+    task_name: &str,
+    current_task_slug: &str,
+) -> bool {
+    if !comment_body.contains(PR_COMMENT_MARKER) {
+        return false;
+    }
+    if let Some(slug) = extract_overview_task_slug(comment_body) {
+        return slug == current_task_slug;
+    }
+    // Legacy v2.1 overview comment without an explicit task marker: if it carries a
+    // `### Clausura Review — <task>` heading for a different task, leave it untouched.
+    const HEADER_PREFIX: &str = "### Clausura Review — ";
+    if let Some(idx) = comment_body.find(HEADER_PREFIX) {
+        let rest = &comment_body[idx + HEADER_PREFIX.len()..];
+        let existing_task = rest.lines().next().unwrap_or("").trim();
+        return existing_task.is_empty()
+            || normalize_task_slug(existing_task) == current_task_slug
+            || existing_task == task_name.trim();
+    }
+    true
 }
 
 /// Format an inline PR/MR review comment body for `finding`.
@@ -675,8 +824,28 @@ pub fn format_inline_comment(
     anchor: InlineAnchor,
     platform: ResolvedPlatform,
 ) -> String {
+    format_inline_comment_for_task(finding, fingerprint, None, anchor, platform)
+}
+
+fn format_inline_comment_for_task(
+    finding: &Finding,
+    fingerprint: &str,
+    task_slug: Option<&str>,
+    anchor: InlineAnchor,
+    platform: ResolvedPlatform,
+) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "{INLINE_FINDING_MARKER_PREFIX}{fingerprint} -->");
+    match task_slug.filter(|s| !s.trim().is_empty()) {
+        Some(slug) => {
+            let _ = writeln!(
+                out,
+                "{INLINE_FINDING_MARKER_PREFIX}{fingerprint} --> {INLINE_TASK_MARKER_PREFIX}{slug} -->"
+            );
+        }
+        None => {
+            let _ = writeln!(out, "{INLINE_FINDING_MARKER_PREFIX}{fingerprint} -->");
+        }
+    }
 
     let sev_label = match finding.severity {
         Severity::Error => "Error",
@@ -749,6 +918,7 @@ fn partition_findings<'a>(
     findings: &'a [Finding],
     diff_map: &DiffLineMap,
     platform: ResolvedPlatform,
+    task_slug: &str,
     existing_active_fps: &HashSet<String>,
     max_inline: usize,
 ) -> (Vec<PreparedInlineComment>, usize, Vec<&'a Finding>) {
@@ -775,7 +945,8 @@ fn partition_findings<'a>(
                 if existing_active_fps.contains(&fp) {
                     skipped_existing += 1;
                 } else if to_post.len() < max_inline {
-                    let body = format_inline_comment(f, &fp, anchor, platform);
+                    let body =
+                        format_inline_comment_for_task(f, &fp, Some(task_slug), anchor, platform);
                     to_post.push(PreparedInlineComment {
                         fingerprint: fp,
                         path,
@@ -845,7 +1016,11 @@ fn render_overview_comment_with_verdict(
     verdict_known: bool,
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "{PR_COMMENT_MARKER}");
+    let task_slug = normalize_task_slug(task_name);
+    let _ = writeln!(
+        out,
+        "{PR_COMMENT_MARKER}\n{OVERVIEW_TASK_MARKER_PREFIX}{task_slug} -->"
+    );
 
     let _ = writeln!(out, "### Clausura Review — {task_name}\n");
     if !verdict_known && report.status == RunStatus::Complete {
@@ -1108,10 +1283,12 @@ pub async fn publish_review(
         .unwrap_or_default();
         let diff_map = DiffLineMap::from_unified_diff(&diff_text);
         let empty = HashSet::new();
+        let task_slug = normalize_task_slug(&opts.task_name);
         let (to_post, skipped_existing, fallback) = partition_findings(
             &report.findings,
             &diff_map,
             platform,
+            &task_slug,
             &empty,
             opts.max_inline_comments,
         );
@@ -1328,8 +1505,9 @@ async fn publish_github(
         .unwrap_or_default();
     let diff_map = DiffLineMap::from_unified_diff(&diff_text);
 
-    // 2. Discover existing Clausura inline comments on this PR for deduplication & auto-resolve.
-    let existing_inline = list_github_inline_comments(client, &env).await;
+    // 2. Discover existing Clausura inline comments for this task on this PR.
+    let task_slug = normalize_task_slug(&opts.task_name);
+    let existing_inline = list_github_inline_comments(client, &env, &task_slug).await;
     let active_fps: HashSet<String> = existing_inline
         .iter()
         .filter(|c| !c.already_resolved)
@@ -1377,6 +1555,7 @@ async fn publish_github(
         &report.findings,
         &diff_map,
         ResolvedPlatform::GitHub,
+        &task_slug,
         &active_fps,
         opts.max_inline_comments,
     );
@@ -1441,7 +1620,8 @@ async fn publish_github(
         opts.verdict_known,
     );
     let (updated_overview, created_overview) =
-        upsert_github_overview_comment(client, &env, &overview_md).await?;
+        upsert_github_overview_comment(client, &env, &opts.task_name, &task_slug, &overview_md)
+            .await?;
 
     Ok(PublishOutcome {
         platform: Some(ResolvedPlatform::GitHub),
@@ -1458,6 +1638,7 @@ async fn publish_github(
 async fn list_github_inline_comments(
     client: &Client,
     env: &GitHubEnv,
+    current_task_slug: &str,
 ) -> Vec<ExistingGhInlineComment> {
     let mut out = Vec::new();
     for page in 1..=10 {
@@ -1488,6 +1669,9 @@ async fn list_github_inline_comments(
             let Some(body) = item.get("body").and_then(|v| v.as_str()) else {
                 continue;
             };
+            if !inline_comment_belongs_to_task(body, current_task_slug) {
+                continue;
+            }
             if let Some(fp) = extract_finding_fingerprint(body) {
                 out.push(ExistingGhInlineComment {
                     id,
@@ -1574,6 +1758,8 @@ async fn submit_github_pr_review(
 async fn upsert_github_overview_comment(
     client: &Client,
     env: &GitHubEnv,
+    task_name: &str,
+    current_task_slug: &str,
     body: &str,
 ) -> Result<(bool, bool), String> {
     let mut existing_id: Option<u64> = None;
@@ -1601,7 +1787,7 @@ async fn upsert_github_overview_comment(
             if item
                 .get("body")
                 .and_then(|v| v.as_str())
-                .is_some_and(|b| b.contains(PR_COMMENT_MARKER))
+                .is_some_and(|b| overview_comment_matches_task(b, task_name, current_task_slug))
             {
                 existing_id = item.get("id").and_then(|v| v.as_u64());
                 break;
@@ -1863,8 +2049,9 @@ async fn publish_gitlab(
     }
     let diff_map = DiffLineMap::from_unified_diff(&diff_chunks);
 
-    // 2. Fetch existing discussions for fingerprint dedup & auto-resolve.
-    let existing = list_gitlab_discussions(client, &mr_base_url, &env.token).await;
+    // 2. Fetch existing discussions for this task for fingerprint dedup & auto-resolve.
+    let task_slug = normalize_task_slug(&opts.task_name);
+    let existing = list_gitlab_discussions(client, &mr_base_url, &env.token, &task_slug).await;
     let active_fps: HashSet<String> = existing
         .iter()
         .filter(|d| !d.resolved)
@@ -1897,6 +2084,7 @@ async fn publish_gitlab(
         &report.findings,
         &diff_map,
         ResolvedPlatform::GitLab,
+        &task_slug,
         &active_fps,
         opts.max_inline_comments,
     );
@@ -1971,8 +2159,15 @@ async fn publish_gitlab(
         &fallback,
         opts.verdict_known,
     );
-    let (updated_overview, created_overview) =
-        upsert_gitlab_overview_note(client, &mr_base_url, &env.token, &overview_md).await?;
+    let (updated_overview, created_overview) = upsert_gitlab_overview_note(
+        client,
+        &mr_base_url,
+        &env.token,
+        &opts.task_name,
+        &task_slug,
+        &overview_md,
+    )
+    .await?;
 
     Ok(PublishOutcome {
         platform: Some(ResolvedPlatform::GitLab),
@@ -1990,6 +2185,7 @@ async fn list_gitlab_discussions(
     client: &Client,
     mr_base_url: &str,
     token: &str,
+    current_task_slug: &str,
 ) -> Vec<ExistingGlDiscussion> {
     let mut out = Vec::new();
     for page in 1..=10 {
@@ -2017,6 +2213,9 @@ async fn list_gitlab_discussions(
             let Some(body) = first_note.get("body").and_then(|v| v.as_str()) else {
                 continue;
             };
+            if !inline_comment_belongs_to_task(body, current_task_slug) {
+                continue;
+            }
             if let Some(fp) = extract_finding_fingerprint(body) {
                 let resolved = first_note
                     .get("resolved")
@@ -2040,6 +2239,8 @@ async fn upsert_gitlab_overview_note(
     client: &Client,
     mr_base_url: &str,
     token: &str,
+    task_name: &str,
+    current_task_slug: &str,
     body: &str,
 ) -> Result<(bool, bool), String> {
     let mut existing_id: Option<u64> = None;
@@ -2063,7 +2264,7 @@ async fn upsert_gitlab_overview_note(
             if item
                 .get("body")
                 .and_then(|v| v.as_str())
-                .is_some_and(|b| b.contains(PR_COMMENT_MARKER))
+                .is_some_and(|b| overview_comment_matches_task(b, task_name, current_task_slug))
             {
                 existing_id = item.get("id").and_then(|v| v.as_u64());
                 break;
@@ -2722,5 +2923,152 @@ index 1111111..2222222 100644
         .await
         .unwrap_err();
         assert!(auto_err.contains("Gate verdict is absent"));
+    }
+
+    #[tokio::test]
+    async fn test_parallel_tasks_isolate_overview_comments_and_inline_threads() {
+        let server = MockServer::start().await;
+
+        let sec_finding = sample_finding("sql-injection", "src/db.rs", 10, 11, "sec_ev", None);
+        let any_finding = sample_finding("no-any", "src/db.rs", 9, 9, "any_ev", None);
+        let fp_sec = finding_fingerprint(&sec_finding);
+        let fp_any = finding_fingerprint(&any_finding);
+
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/pulls/55"))
+            .and(header("Accept", "application/vnd.github.v3.diff"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SAMPLE_DIFF))
+            .mount(&server)
+            .await;
+
+        // PR already has an active inline comment AND an overview comment from
+        // `server-security-audit`, plus a stale inline comment from `no-any-type-check`.
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/pulls/55/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 301,
+                    "body": format!("<!-- clausura-finding:{fp_sec} --> <!-- clausura-task:server-security-audit -->\n**Error · `sql-injection`**")
+                },
+                {
+                    "id": 302,
+                    "body": format!("<!-- clausura-finding:{fp_any} --> <!-- clausura-task:no-any-type-check -->\n**Error · `no-any`**")
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        // Only `no-any-type-check`'s own stale comment (302) may be resolved;
+        // `server-security-audit`'s active comment (301) must NEVER be touched!
+        Mock::given(method("PATCH"))
+            .and(path("/repos/acme/app/pulls/comments/302"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 302})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/issues/55/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 701,
+                    "body": "<!-- clausura-review -->\n<!-- clausura-review-task:server-security-audit -->\n### Clausura Review — server-security-audit\nPassed"
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        // `no-any-type-check` must POST a separate overview comment instead of
+        // overwriting `server-security-audit`'s comment 701.
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/app/issues/55/comments"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 702})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let clean_report = make_report(vec![], RunStatus::Complete, 0);
+        let opts = PublishOptions {
+            platform: ReviewPlatform::GitHub,
+            repo: Some("acme/app".into()),
+            pr_number: Some(55),
+            token: Some("ghs_test".into()),
+            api_url: Some(server.uri()),
+            commit_sha: Some("abcdef1234567890".into()),
+            task_name: "no-any-type-check".into(),
+            ..Default::default()
+        };
+
+        let outcome = publish_review(&clean_report, &opts).await.unwrap();
+        assert_eq!(outcome.resolved_stale, 1);
+        assert!(outcome.created_overview);
+        assert!(!outcome.updated_overview);
+        assert!(outcome
+            .overview_markdown
+            .contains("<!-- clausura-review-task:no-any-type-check -->"));
+        assert_eq!(normalize_task_slug("Foo -- Bar / Baz"), "foo-bar-/-baz");
+    }
+
+    #[test]
+    fn test_aggregated_batch_summary_failed_status_maps_cleanly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sarif = tmp.path().join("merged.sarif");
+        SarifFormatter::write_to_file_with_verdict(&[], &sarif, false, None, None, &[]).unwrap();
+
+        // 1. All batches completed, one violated a fail gate -> RunStatus::Complete, exit_code = 1.
+        let gate_fail_summary = tmp.path().join("gate-fail.json");
+        std::fs::write(
+            &gate_fail_summary,
+            r#"{
+                "task_id": "task-server-security-audit",
+                "status": "failed",
+                "exit_code": 1,
+                "batches": [
+                    {"prefix": "b1", "ok": false, "returncode": 1, "status": "complete", "exit_code": 1},
+                    {"prefix": "b2", "ok": true, "returncode": 0, "status": "complete", "exit_code": 0}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_artifact_report(Some(&sarif), Some(&gate_fail_summary), None).unwrap();
+        assert_eq!(loaded.report.status, RunStatus::Complete);
+        assert_eq!(loaded.report.exit_code, 1);
+        assert!(loaded.verdict_known);
+
+        // 2. One batch was incomplete -> RunStatus::Incomplete (must not auto-resolve threads).
+        let incomplete_summary = tmp.path().join("incomplete-batch.json");
+        std::fs::write(
+            &incomplete_summary,
+            r#"{
+                "task_id": "task-server-security-audit",
+                "status": "failed",
+                "exit_code": 1,
+                "batches": [
+                    {"prefix": "b1", "ok": true, "returncode": 0, "status": "complete", "exit_code": 0},
+                    {"prefix": "b2", "ok": false, "returncode": 2, "status": "incomplete", "exit_code": 2}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let loaded_inc =
+            load_artifact_report(Some(&sarif), Some(&incomplete_summary), None).unwrap();
+        assert_eq!(loaded_inc.report.status, RunStatus::Incomplete);
+
+        // 3. One batch crashed / missing summary -> RunStatus::Error.
+        let crash_summary = tmp.path().join("crash-batch.json");
+        std::fs::write(
+            &crash_summary,
+            r#"{
+                "task_id": "task-server-security-audit",
+                "status": "failed",
+                "exit_code": 1,
+                "batches": [
+                    {"prefix": "b1", "ok": false, "returncode": 2, "status": null, "exit_code": null}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let loaded_err = load_artifact_report(Some(&sarif), Some(&crash_summary), None).unwrap();
+        assert_eq!(loaded_err.report.status, RunStatus::Error);
     }
 }
